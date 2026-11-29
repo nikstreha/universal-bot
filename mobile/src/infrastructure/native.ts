@@ -6,7 +6,7 @@ export const device: DevicePort = {
   getSession:()=>call('getSession'), beginLogin:url=>call('beginLogin',url), pollLogin:()=>call('pollLogin'),
   requestAccess:()=>call('requestAccess'), logout:()=>call('logout'), pickFiles:()=>call('pickFiles'),
   deviceAlbums:sessionId=>call('deviceAlbums',sessionId),
-  deviceMedia:(album,cursor,sessionId)=>call('deviceMedia',album,cursor,sessionId),
+  deviceMedia:(album,cursor,sessionId,order)=>call('deviceMedia',album,cursor,sessionId,order),
   selectDeviceMedia:(uris,sessionId)=>call('selectDeviceMedia',uris,sessionId),
   enqueue:(files,mode)=>call('enqueue',files,mode), download:file=>call('download',file),
   downloadFiles:(files,mode,sessionId)=>call('downloadFiles',files,mode,sessionId),

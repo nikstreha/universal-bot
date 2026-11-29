@@ -122,8 +122,9 @@ class StorageBridge(private val context:ReactApplicationContext):ReactContextBas
             .put("columns",preferences.getString("columns","3")!!.toInt())
             .put("baseUrl",preferences.getString("baseUrl",BuildConfig.SERVER_URL))
             .put("galleryOrder",preferences.getString("galleryOrder","desc"))
+            .put("deviceMediaOrder",preferences.getString("deviceMediaOrder","desc"))
     }
-    @ReactMethod fun preference(key:String,value:String) { if(key in setOf("theme","columns","galleryOrder"))preferences.edit().putString(key,value).apply() }
+    @ReactMethod fun preference(key:String,value:String) { if(key in setOf("theme","columns","galleryOrder","deviceMediaOrder"))preferences.edit().putString(key,value).apply() }
     @ReactMethod fun beginLogin(baseUrl:String,promise:Promise)=async(promise) {
         require(secure.read("session")==null) { "Сначала выйдите из текущего аккаунта" }
         val server=ServerPolicy.base(baseUrl)
@@ -200,9 +201,9 @@ class StorageBridge(private val context:ReactApplicationContext):ReactContextBas
         require(sameSession(sessionId)) { "Сессия изменилась" }
         DeviceMediaCatalog(context).albums().also { require(sameSession(sessionId)) }
     }
-    @ReactMethod fun deviceMedia(album:String,before:String,sessionId:String,promise:Promise)=async(promise) {
+    @ReactMethod fun deviceMedia(album:String,cursor:String,sessionId:String,order:String,promise:Promise)=async(promise) {
         require(sameSession(sessionId)) { "Сессия изменилась" }
-        DeviceMediaCatalog(context).page(album,before).also { require(sameSession(sessionId)) }
+        DeviceMediaCatalog(context).page(album,cursor,order).also { require(sameSession(sessionId)) }
     }
     @ReactMethod fun selectDeviceMedia(uris:ReadableArray,sessionId:String,promise:Promise)=async(promise) {
         require(sameSession(sessionId)) { "Сессия изменилась" }

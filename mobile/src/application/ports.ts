@@ -1,4 +1,4 @@
-import type {DeviceAlbum, DeviceFile, DeviceMedia, Page, Session, StoredFile, Transfer} from '../domain/models';
+import type {CatalogOrder, DeviceAlbum, DeviceFile, DeviceMedia, Page, Session, StoredFile, Transfer} from '../domain/models';
 export interface ApiPort {
   request<T>(path: string, body?: unknown, method?: string, headers?: Record<string,string>): Promise<T>;
   setSession(session: Session|null): void;
@@ -12,7 +12,7 @@ export interface DevicePort {
   logout(): Promise<void>;
   pickFiles(): Promise<DeviceFile[]>;
   deviceAlbums(sessionId: string): Promise<DeviceAlbum[]>;
-  deviceMedia(album: string, cursor: string, sessionId: string): Promise<Page<DeviceMedia>>;
+  deviceMedia(album: string, cursor: string, sessionId: string, order: CatalogOrder): Promise<Page<DeviceMedia>>;
   selectDeviceMedia(uris: string[], sessionId: string): Promise<DeviceFile[]>;
   enqueue(files: DeviceFile[], mode: 'copy'|'move'): Promise<void>;
   download(file: StoredFile): Promise<void>;
@@ -25,6 +25,6 @@ export interface DevicePort {
   canManageMedia(): Promise<boolean>;
   requestManageMedia(): Promise<void>;
   immersive(enabled: boolean): void;
-  preferences(): Promise<{theme: string; columns: number; baseUrl: string; galleryOrder?: string}>;
+  preferences(): Promise<{theme: string; columns: number; baseUrl: string; galleryOrder?: string; deviceMediaOrder?: string}>;
   preference(key: string, value: string): void;
 }

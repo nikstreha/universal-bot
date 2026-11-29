@@ -14,7 +14,7 @@ import org.json.JSONObject
 class DeviceMediaCatalog(private val context: Context) {
     private val collection = MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL)
     private val visible = "media_type IN (1,3) AND is_pending=0 AND is_trashed=0"
-    private val projection = arrayOf("_id", "_display_name", "_size", "mime_type", "media_type", "volume_name", "bucket_id", "bucket_display_name")
+    private val projection = arrayOf("_id", "_display_name", "_size", "mime_type", "media_type", "volume_name", "date_added")
 
     private fun file(cursor: Cursor): JSONObject {
         val volume = cursor.getString(5)
@@ -40,7 +40,11 @@ class DeviceMediaCatalog(private val context: Context) {
         return JSONArray(albums.values.sortedBy { it.getString("name").lowercase() })
     }
 
-    fun page(album: String, before: String): JSONObject {
+    fun page(album: String, pageCursor: String, order: String): JSONObject {
+        require(order in setOf("asc", "desc"))
+        val ascending = order == "asc"
+        val direction = if (ascending) "ASC" else "DESC"
+        val comparison = if (ascending) ">" else "<"
         val clauses = mutableListOf(visible)
         val arguments = mutableListOf<String>()
         if (album.isNotEmpty()) {
@@ -49,26 +53,40 @@ class DeviceMediaCatalog(private val context: Context) {
             clauses.add("volume_name=? AND bucket_id=?")
             arguments.addAll(parts)
         }
-        if (before.isNotEmpty()) {
-            require(before.toLong() > 0)
-            clauses.add("_id<?"); arguments.add(before)
+        if (pageCursor.isNotEmpty()) {
+            val anchor = JSONArray(pageCursor)
+            val id = anchor.getLong(1).also { require(it > 0) }.toString()
+            val volume = anchor.getString(2)
+            val sameDate = "(_id$comparison? OR (_id=? AND volume_name$comparison?))"
+            if (anchor.isNull(0)) {
+                val laterDates = if (ascending) "date_added IS NOT NULL OR " else ""
+                clauses.add("(${laterDates}(date_added IS NULL AND $sameDate))")
+            } else {
+                val date = anchor.getLong(0).toString()
+                val undated = if (ascending) "" else "date_added IS NULL OR "
+                clauses.add("(${undated}date_added$comparison? OR (date_added=? AND $sameDate))")
+                arguments.addAll(listOf(date, date))
+            }
+            arguments.addAll(listOf(id, id, volume))
         }
         val query = Bundle().apply {
             putString(ContentResolver.QUERY_ARG_SQL_SELECTION, clauses.joinToString(" AND "))
             putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, arguments.toTypedArray())
-            putString(ContentResolver.QUERY_ARG_SQL_SORT_ORDER, "_id DESC")
+            putString(ContentResolver.QUERY_ARG_SQL_SORT_ORDER, "date_added $direction, _id $direction, volume_name $direction")
             putInt(ContentResolver.QUERY_ARG_LIMIT, 121)
         }
         val items = JSONArray()
-        var cursorId: String? = null
+        var nextCursor: String? = null
         var more = false
         context.contentResolver.query(collection, projection, query, null)?.use { cursor ->
             while (cursor.moveToNext()) {
                 if (items.length() == 120) { more = true; break }
-                items.put(file(cursor)); cursorId = cursor.getLong(0).toString()
+                items.put(file(cursor))
+                val date = if (cursor.isNull(6)) JSONObject.NULL else cursor.getLong(6)
+                nextCursor = JSONArray().put(date).put(cursor.getLong(0)).put(cursor.getString(5)).toString()
             }
         }
-        return JSONObject().put("items", items).put("next_cursor", if (more) cursorId else JSONObject.NULL)
+        return JSONObject().put("items", items).put("next_cursor", if (more) nextCursor else JSONObject.NULL)
     }
 
     fun resolve(raw: String): JSONObject {

@@ -26,6 +26,7 @@ function StorageApp(){
   const insets=useSafeAreaInsets(),system=useColorScheme();
   const [theme,setTheme]=useState<Theme>('system'),[columns,setColumns]=useState(3);
   const [galleryOrder,setGalleryOrder]=useState<CatalogOrder>('desc');
+  const [deviceMediaOrder,setDeviceMediaOrder]=useState<CatalogOrder>('desc');
   const dark=theme==='dark'||theme==='system'&&system==='dark';
   const color=useMemo(()=>dark?{bg:'#171717',surface:'#202020',ink:'#F2F2F2',muted:'#A5A5A5',line:'#363636',accent:'#FF9138',buttonInk:'#171717'}:{bg:'#FFFFFF',surface:'#F5F5F5',ink:'#202020',muted:'#777777',line:'#E3E3E3',accent:'#CE3036',buttonInk:'#FFFFFF'},[dark]);
   const [session,setSession]=useState<Session|null>(null),[booting,setBooting]=useState(true),[screen,setScreen]=useState<Screen>('gallery');
@@ -51,7 +52,7 @@ function StorageApp(){
   const safe=(action:()=>Promise<unknown>)=>{action().catch(notify);};
   const go=(next:Screen)=>{if(next!=='gallery'){setServerSelected(new Map());setServerSelecting(false);}if(next==='settings')lastScreen.current=screen;setScreen(next);setSheet(null);};
 
-  useEffect(()=>{(async()=>{const prefs=await storage.device.preferences();setTheme(prefs.theme as Theme);setColumns(Math.max(2,Math.min(6,prefs.columns)));setGalleryOrder(prefs.galleryOrder==='asc'?'asc':'desc');setBaseUrl(prefs.baseUrl);const restored=await storage.restoreSession();setSession(restored);})().catch(notify).finally(()=>setBooting(false));},[]);
+  useEffect(()=>{(async()=>{const prefs=await storage.device.preferences();setTheme(prefs.theme as Theme);setColumns(Math.max(2,Math.min(6,prefs.columns)));setGalleryOrder(prefs.galleryOrder==='asc'?'asc':'desc');setDeviceMediaOrder(prefs.deviceMediaOrder==='asc'?'asc':'desc');setBaseUrl(prefs.baseUrl);const restored=await storage.restoreSession();setSession(restored);})().catch(notify).finally(()=>setBooting(false));},[]);
   useEffect(()=>{
     requestGeneration.current++;catalogKey.current='';completed.current=null;positions.current={};galleryAnchor.current=undefined;
     setMedia([]);setDocuments([]);setTrash([]);setTransfers([]);setProfile(null);
@@ -143,9 +144,14 @@ function StorageApp(){
     resetGalleryPage();
     setGalleryOrder(order);storage.device.preference('galleryOrder',order);
   };
-  const chooseGalleryOrder=()=>setSheet({title:'Порядок по дате загрузки',items:(['desc','asc'] as const).map(order=>({
-    label:galleryOrderLabels[order],action:()=>changeGalleryOrder(order),
+  const chooseMediaOrder=(title:string,onChange:(order:CatalogOrder)=>void)=>setSheet({title,items:(['desc','asc'] as const).map(order=>({
+    label:galleryOrderLabels[order],action:()=>onChange(order),
   }))});
+  const chooseGalleryOrder=()=>chooseMediaOrder('Порядок по дате загрузки',changeGalleryOrder);
+  const chooseDeviceMediaOrder=()=>chooseMediaOrder('Порядок по дате добавления',order=>{
+    setDeviceMediaOrder(order);
+    storage.device.preference('deviceMediaOrder',order);
+  });
   const acceptPicked=(chosen:DeviceFile[])=>{if(chosen.length){setPicked(chosen);setSelection(new Set(chosen.map(f=>f.uri)));setMode('copy');go('picker');}};
   const pick=()=>{pickerOrigin.current=screen==='files'?'files':'gallery';if(screen==='gallery'){go('device');return;}safe(async()=>acceptPicked(await storage.device.pickFiles()));};
   const ensureMedia=async()=>{
@@ -278,7 +284,7 @@ function StorageApp(){
 
   let body:React.ReactNode;
   if(screen==='device'){
-    body=<DeviceMediaPicker sessionId={session.localId} color={color} columns={columns} onColumnsChange={changeColumns} onBack={()=>go(pickerOrigin.current)} onSelected={acceptPicked}/>;
+    body=<DeviceMediaPicker sessionId={session.localId} color={color} columns={columns} onColumnsChange={changeColumns} order={deviceMediaOrder} orderLabel={galleryOrderLabels[deviceMediaOrder]} onChooseOrder={chooseDeviceMediaOrder} onBack={()=>go(pickerOrigin.current)} onSelected={acceptPicked}/>;
   }else if(screen==='viewer'&&active){
     body=<View style={[styles.fill,{backgroundColor:'#050505'}]}><StatusBar hidden/><View style={[styles.viewerImage]} {...viewerResponder.panHandlers}>{active.media_kind==='video'?<Video source={storage.api.mediaSource(active)} style={styles.fill}/>:<Image source={storage.api.mediaSource(active)} resizeMode="contain" style={[styles.fill,{transform:[{translateX:pan.x},{translateY:pan.y},{scale:zoom}]}]}/>}</View>{viewerControls?<><View style={[styles.viewerTop,{paddingTop:Math.max(12,insets.top)}]}><Pressable onPress={()=>go('gallery')} style={viewerIconButton}><Text style={[styles.icon,{color:'#fff'}]}>‹</Text></Pressable><Text style={{color:'#fff'}}>{viewer+1} / {media.length}</Text><Pressable onPress={()=>showInfo(active)} style={viewerIconButton}><Text style={{color:'#fff',fontSize:24}}>ⓘ</Text></Pressable></View><View style={[styles.viewerBottom,{paddingBottom:Math.max(15,insets.bottom)}]}><Text style={{color:'#fff',fontSize:14}}>{active.original_name}</Text><View style={[styles.toolbar,{justifyContent:'space-between',marginTop:18}]}><Pressable onPress={()=>next(-1)} style={viewerIconButton}><Text style={{color:'#fff',fontSize:26}}>‹</Text></Pressable><Pressable onPress={()=>download(active)} style={viewerIconButton}><Text style={{color:'#fff',fontSize:24}}>↓</Text></Pressable><Pressable onPress={()=>trashFile(active)} style={viewerIconButton}><Text style={{color:'#fff',fontSize:24}}>⌫</Text></Pressable><Pressable onPress={()=>next(1)} style={viewerIconButton}><Text style={{color:'#fff',fontSize:26}}>›</Text></Pressable></View></View></>:null}</View>;
   }else if(screen==='picker'){
