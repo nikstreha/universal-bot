@@ -13,6 +13,8 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.work.Constraints
@@ -30,6 +32,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 object TransferScheduler {
     const val NOTIFICATION=1008
+    private const val FINISH_NOTIFICATION=1009
+    private const val FINISH_CHANNEL="finish-transfer"
+    private var finishNotificationKey:String?=null
     fun notification(context: Context): Notification {
         val manager=context.getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(NotificationChannel("transfer","Передача файлов",NotificationManager.IMPORTANCE_LOW))
@@ -46,11 +51,46 @@ object TransferScheduler {
         WorkManager.getInstance(context).cancelUniqueWork("storage-transfer")
         context.getSystemService(JobScheduler::class.java).cancel(1007)
         context.getSystemService(NotificationManager::class.java).cancel(NOTIFICATION)
+        clearFinishNotification(context)
+    }
+    @Synchronized fun clearFinishNotification(context:Context) {
+        finishNotificationKey=null
+        context.getSystemService(NotificationManager::class.java).cancel(FINISH_NOTIFICATION)
+    }
+    fun updateFinishNotification(context:Context,sessionId:String,rows:List<JSONObject>) {
+        val batches=rows.filter {
+            it.optString("mode")=="move" && it.optString("direction")=="upload" && it.optString("state")!="cancelled"
+        }.groupBy { it.optString("move_batch") }
+        val remaining=batches.values.filter { batch -> batch.all { it.optString("file_id").isNotBlank() } }
+            .flatten().filter { it.optString("state") in TransferEngine.DELETION_WAIT }
+        SecureStore(context).withSession { session ->
+            if(session?.optString("localId")!=sessionId)return@withSession
+            if(remaining.isEmpty()) { clearFinishNotification(context);return@withSession }
+            if(Build.VERSION.SDK_INT>=33 && context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED)return@withSession
+            showFinishNotification(context,remaining)
+        }
+    }
+    @Synchronized private fun showFinishNotification(context:Context,pending:List<JSONObject>) {
+        val key=pending.joinToString(",") { it.getString("id") }
+        if(key==finishNotificationKey)return
+        val manager=context.getSystemService(NotificationManager::class.java)
+        manager.createNotificationChannel(NotificationChannel(FINISH_CHANNEL,"Завершение переноса",NotificationManager.IMPORTANCE_DEFAULT))
+        val target=Intent(Intent.ACTION_VIEW,Uri.parse("storage://transfer-queue"),context,MainActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        val open=PendingIntent.getActivity(context,FINISH_NOTIFICATION,target,PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        val message="Оригиналов на устройстве: ${pending.size}"
+        val notification=NotificationCompat.Builder(context,FINISH_CHANNEL).setSmallIcon(android.R.drawable.stat_sys_upload_done)
+            .setContentTitle("Файлы переданы. Завершите перенос").setContentText(message)
+            .setContentIntent(open).setAutoCancel(true).setOnlyAlertOnce(true).build()
+        manager.notify(FINISH_NOTIFICATION,notification)
+        finishNotificationKey=key
     }
     fun kick(context: Context) {
         val session=SecureStore(context).read("session")?:return
-        val pending=TransferDatabase(context).rows(session.getString("userId"),session.getString("baseUrl")).any { it.getString("state") in TransferEngine.RUNNABLE }
-        if(!pending)return
+        val rows=TransferDatabase(context).rows(session.getString("userId"),session.getString("baseUrl"))
+        updateFinishNotification(context,session.getString("localId"),rows)
+        if(rows.none { it.getString("state") in TransferEngine.RUNNABLE })return
+        if(TransferEngine.wakeRunning())return
         if(Build.VERSION.SDK_INT>=34) {
             val job=JobInfo.Builder(1007,ComponentName(context,TransferJobService::class.java))
                 .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY).setUserInitiated(true).build()
@@ -84,11 +124,13 @@ class TransferJobService:JobService() {
 
 class TransferActions:BroadcastReceiver() {
     override fun onReceive(context:Context,intent:Intent) {
-        val session=SecureStore(context).read("session")?:return
-        if(intent.action !in setOf("pause","cancel") || intent.getStringExtra("session_id")!=session.optString("localId"))return
-        val db=TransferDatabase(context)
-        db.rows(session.getString("userId"),session.getString("baseUrl")).filter { it.getString("state") in TransferEngine.RUNNABLE }.forEach {
-            db.patch(it.getString("id"),if(intent.action=="cancel")"cancelled" else "paused")
+        SecureStore(context).withSession { session ->
+            if(session==null || intent.action !in setOf("pause","cancel") || intent.getStringExtra("session_id")!=session.optString("localId"))return@withSession
+            val db=TransferDatabase(context)
+            val ids=db.rows(session.getString("userId"),session.getString("baseUrl")).map { it.getString("id") }
+            val state=if(intent.action=="cancel")"cancelled" else "paused"
+            db.patchAll(ids,JSONObject().put("state",state),TransferEngine.RUNNABLE)
         }
+        TransferScheduler.kick(context)
     }
 }

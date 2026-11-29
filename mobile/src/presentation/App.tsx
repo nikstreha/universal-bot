@@ -10,15 +10,22 @@ import {storage} from '../composition';
 import {DeviceMediaPicker} from './DeviceMediaPicker';
 import {ActionSheet, type ActionSheetModel} from './ActionSheet';
 import {GridControls, MediaGrid, type MediaGridItem, type GridAnchor} from './MediaGrid';
+import {formatTransferEta,sampleTransferEta,type TransferSample} from './transferEta';
 import type {CatalogOrder, Collection, DeviceFile, Profile, Session, StoredFile, Theme, Transfer} from '../domain/models';
 
 type Screen='gallery'|'files'|'queue'|'settings'|'trash'|'picker'|'device'|'viewer';
 type GalleryKind='all'|'photo'|'video';
+type TransferFilter='all'|'actionable'|'finished';
 const Video=requireNativeComponent<ViewProps & {source:{uri:string;headers:Record<string,string>}}>('StorageVideo');
 const bytes=(value:number)=>value>=1024**3?(value/1024**3).toFixed(1)+' ГБ':value>=1024**2?(value/1024**2).toFixed(1)+' МБ':Math.round(value/1024)+' КБ';
 const dateLabel=(value:string)=>new Date(value+'T12:00:00').toLocaleDateString('ru-RU',{day:'numeric',month:'long',year:'numeric'});
-const stateLabel:Record<string,string>={queued:'В очереди',preparing:'Подготовка',uploading:'Передача',verifying:'Проверяем копию',done:'Готово',waiting_network:'Ожидаем соединения',waiting_auth:'Войдите повторно',access_revoked:'Доступ отозван',needs_source:'Нет доступа к исходнику',awaiting_foreground:'Откройте приложение для завершения',awaiting_permission:'Нужно разрешение удаления',removing_server:'Убираем серверную копию',deleting:'Удаляем оригинал',kept_local:'Оригинал оставлен',paused:'Пауза',cancelled:'Отменено',failed:'Ошибка'};
+const stateLabel:Record<string,string>={queued:'В очереди',preparing:'Подготовка',uploading:'Передача',verifying:'Проверяем копию',finalizing:'Сервер сохраняет файл',uploaded:'Ожидает пакетной проверки',checking_move:'Проверяем копию',done:'Готово',waiting_network:'Ожидаем соединения',waiting_auth:'Войдите повторно',access_revoked:'Доступ отозван',needs_source:'Нет доступа к исходнику',awaiting_foreground:'Готов к удалению с устройства',awaiting_permission:'Нужно разрешение удаления',removing_server:'Убираем серверную копию',deleting:'Удаляем оригинал',kept_local:'Оригинал оставлен',paused:'Пауза',cancelled:'Отменено',failed:'Ошибка'};
 const finished=new Set(['done','kept_local','cancelled']);
+const transferErrors=new Set(['failed','needs_source','access_revoked']);
+const moveDeletionWait=new Set(['awaiting_foreground','awaiting_permission']);
+const hasTransferAction=(item:Transfer)=>!finished.has(item.state)&&item.state!=='deleting';
+const isUploadMove=(item:Transfer)=>item.direction==='upload'&&item.mode==='move';
+const transferFilterLabels:Record<TransferFilter,string>={all:'Все',actionable:'С действиями',finished:'Завершённые'};
 const galleryOrderLabels:Record<CatalogOrder,string>={desc:'Сначала новые',asc:'Сначала старые'};
 
 export default function App(){return <SafeAreaProvider><StorageApp/></SafeAreaProvider>;}
@@ -35,6 +42,9 @@ function StorageApp(){
   const [media,setMedia]=useState<StoredFile[]>([]),[documents,setDocuments]=useState<StoredFile[]>([]),[trash,setTrash]=useState<StoredFile[]>([]);
   const [queries,setQueries]=useState({media:'',files:''}),[dates,setDates]=useState({media:'',files:''}),[kind,setKind]=useState<GalleryKind>('all');
   const [cursor,setCursor]=useState<string|null>(null),[revision,setRevision]=useState(0),[transfers,setTransfers]=useState<Transfer[]>([]);
+  const [transferFilter,setTransferFilter]=useState<TransferFilter>('all');
+  const [transferEta,setTransferEta]=useState<number|null|undefined>(undefined);
+  const [openTransferQueue,setOpenTransferQueue]=useState(false);
   const [picked,setPicked]=useState<DeviceFile[]>([]),[selection,setSelection]=useState<Set<string>>(new Set()),[mode,setMode]=useState<'copy'|'move'>('copy');
   const [viewer,setViewer]=useState(0),[viewerControls,setViewerControls]=useState(true),[zoom,setZoom]=useState(1),[pan,setPan]=useState({x:0,y:0});
   const [serverSelected,setServerSelected]=useState<Map<string,StoredFile>>(new Map()),[serverSelecting,setServerSelecting]=useState(false),[bulkBusy,setBulkBusy]=useState(false),[pendingShare,setPendingShare]=useState<string|null>(null);
@@ -56,9 +66,19 @@ function StorageApp(){
   useEffect(()=>{
     requestGeneration.current++;catalogKey.current='';completed.current=null;positions.current={};galleryAnchor.current=undefined;
     setMedia([]);setDocuments([]);setTrash([]);setTransfers([]);setProfile(null);
+    setTransferFilter('all');setTransferEta(undefined);
     setPicked([]);setSelection(new Set());setCursor(null);setSheet(null);setError('');
     setScreen('gallery');setViewer(0);setLoading(false);setCatalogDirty(false);setServerSelected(new Map());setServerSelecting(false);setBulkBusy(false);setPendingShare(null);
   },[session?.localId]);
+  useEffect(()=>{
+    const open=(url:string|null|undefined)=>{if(url==='storage://transfer-queue')setOpenTransferQueue(true);};
+    void Linking.getInitialURL().then(open).catch(()=>{});
+    const listener=Linking.addEventListener('url',({url})=>open(url));
+    return()=>listener.remove();
+  },[]);
+  useEffect(()=>{
+    if(session&&openTransferQueue){go('queue');setOpenTransferQueue(false);}
+  },[session,openTransferQueue]);
   useEffect(()=>{
     if(!session)return;
     let live=true;
@@ -82,13 +102,20 @@ function StorageApp(){
   useEffect(()=>{
     if(!session)return;
     let live=true,busy=false;
+    let transferSample:TransferSample|undefined;
+    if(screen==='queue')setTransferEta(undefined);
     const refresh=async()=>{
       if(busy||AppState.currentState!=='active')return;
       busy=true;
       try{
         const rows=await storage.device.transfers();if(!live)return;
         // Progress must not re-render the gallery or restart the video player.
-        if(screen==='queue')setTransfers(previous=>JSON.stringify(previous)===JSON.stringify(rows)?previous:rows);
+        if(screen==='queue'){
+          setTransfers(previous=>JSON.stringify(previous)===JSON.stringify(rows)?previous:rows);
+          const estimate=sampleTransferEta(rows,transferSample,Date.now());
+          transferSample=estimate.sample;
+          setTransferEta(estimate.active?estimate.seconds:undefined);
+        }
         const doneRows=rows.filter(r=>r.state==='done'||r.state==='kept_local');const done=doneRows.map(r=>r.id);
         const previous=completed.current===null?null:new Set(completed.current.split(','));
         if(previous&&doneRows.some(row=>!previous.has(row.id)&&(row.direction==='upload'||row.server_removed)))setCatalogDirty(true);
@@ -175,6 +202,15 @@ function StorageApp(){
       const rows=await storage.device.transfers();if(currentSession.current?.localId===current.localId)setTransfers(rows);
     })}]);
   };
+  const resumeMoves=(action:'finish'|'retry')=>safe(async()=>{
+    if(!session)return;
+    const current=session;
+    if(action==='finish'&&transfers.some(item=>isUploadMove(item)&&item.state==='awaiting_permission'))await ensureMedia();
+    if(currentSession.current?.localId!==current.localId)return;
+    await storage.device.resumeMoveTransfers(action,current.localId);
+    const rows=await storage.device.transfers();
+    if(currentSession.current?.localId===current.localId)setTransfers(rows);
+  });
   const clearServerSelection=()=>{setServerSelected(new Map());setServerSelecting(false);};
   const ensureNotifications=async()=>{if(Number(Platform.Version)>=33)await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS);};
   const confirmDownload=(files:StoredFile[],operation:'copy'|'move')=>{
@@ -303,7 +339,48 @@ function StorageApp(){
   }else if(screen==='settings'){
     body=<>{heading('Настройки',()=>go(lastScreen.current))}<ScrollView contentContainerStyle={styles.content}><Text style={[styles.text,ink]}>{profile?.name||'Telegram'}</Text>{row('Сервер',session.baseUrl)}{row('Корзина','Восстановление в течение 30 дней',()=>go('trash'))}{row('Тема приложения',{system:'Как в системе',light:'Светлая',dark:'Тёмная'}[theme],()=>setSheet({title:'Тема приложения',items:([{label:'Как в системе',action:()=>chooseTheme('system')},{label:'Светлая',action:()=>chooseTheme('light')},{label:'Тёмная',action:()=>chooseTheme('dark')}])}))}{row('Управление медиа','Для автоматического удаления после переноса',()=>safe(ensureMedia))}{row('Активные сессии','Ваши устройства',()=>safe(async()=>{const result=await storage.sessions();setSheet({title:'Сессии',items:result.items.map(item=>({label:item.device_name+(item.is_current?' · эта сессия':' · завершить'),action:()=>safe(async()=>{await storage.revokeSession(item.id);setSheet(null);if(item.is_current){await storage.device.logout();setSession(null);}})}))});}))}{row('Выйти','Остановить передачи этого аккаунта',()=>Alert.alert('Выйти?','Файлы сервера и оригиналы сохранятся.',[{text:'Отмена',style:'cancel'},{text:'Выйти',onPress:()=>safe(async()=>{setSession(null);setMedia([]);setDocuments([]);setTrash([]);setTransfers([]);setProfile(null);catalogKey.current='';await storage.logout();})}]))}</ScrollView></>;
   }else if(screen==='queue'){
-    body=<>{heading('Передача')}{shareGroups.map(group=><View key={group.id} style={styles.actions}>{group.ready?button('Поделиться · '+group.rows.length,()=>safe(async()=>{if(session){await storage.device.openShareBatch(group.id,session.localId);const rows=await storage.device.transfers();if(currentSession.current?.localId===session.localId)setTransfers(rows);}})): <Text style={{color:color.muted}}>Подготовка отправки · {group.rows.filter(row=>row.state==='done').length} / {group.rows.length}</Text>}</View>)}{transfers.some(t=>!finished.has(t.state))?<View style={styles.actions}>{button('Отменить все',cancelAll,true)}</View>:null}<Text style={{color:color.muted,paddingHorizontal:16,paddingBottom:8}}>Завершённые и отменённые — за последние 7 дней</Text><FlatList data={transfers} keyExtractor={item=>item.id} contentContainerStyle={styles.content} ListEmptyComponent={<Text style={{color:color.muted}}>Выберите файлы, чтобы начать передачу.</Text>} renderItem={({item})=><View style={[styles.queueItem,{borderColor:color.line}]}><Text style={[styles.text,ink]}>{item.name}</Text><Text style={[styles.small,{color:color.muted,marginVertical:8}]}>{item.purpose==='share'?'Подготовка отправки':item.direction==='download'?item.mode==='move'?'Возврат на телефон':'Копирование на устройство':item.mode==='move'?'Перенос':'Копирование'} · {bytes(item.size)}</Text><View style={{height:3,backgroundColor:color.line}}><View style={{height:3,width:`${Math.max(0,Math.min(100,item.size?item.progress/item.size*100:0))}%`,backgroundColor:color.accent}}/></View><Text style={{color:color.accent,marginTop:10}}>{stateLabel[item.state]||item.state}</Text>{item.error?<Text style={styles.error}>{item.error}</Text>:null}{!finished.has(item.state)&&item.state!=='deleting'?<View style={styles.toolbar}>{button(item.state==='awaiting_permission'?'Разрешить удаление':item.state==='awaiting_foreground'?'Завершить перенос':item.state==='paused'||item.state==='failed'?'Продолжить':'Пауза',()=>safe(async()=>{if(item.state==='awaiting_permission')await ensureMedia();await storage.device.action(item.id,item.state==='paused'||item.state==='failed'||item.state.startsWith('awaiting')?'resume':'pause');}),true)}{button('Отмена',()=>safe(()=>storage.device.action(item.id,'cancel')),true)}</View>:null}</View>}/></>;
+    const visibleTransfers=transfers.filter(item=>transferFilter==='all'||(transferFilter==='finished'?finished.has(item.state):hasTransferAction(item)));
+    const pendingMoves=transfers.filter(isUploadMove);
+    const canFinish=pendingMoves.some(item=>moveDeletionWait.has(item.state));
+    const canRetry=pendingMoves.some(item=>transferErrors.has(item.state));
+    body=<>{heading('Передача')}
+      {shareGroups.map(group=><View key={group.id} style={styles.actions}>{group.ready?button('Поделиться · '+group.rows.length,()=>safe(async()=>{if(session){await storage.device.openShareBatch(group.id,session.localId);const rows=await storage.device.transfers();if(currentSession.current?.localId===session.localId)setTransfers(rows);}})): <Text style={{color:color.muted}}>Подготовка отправки · {group.rows.filter(row=>row.state==='done').length} / {group.rows.length}</Text>}</View>)}
+      <View style={styles.filters}>
+        {(['all','actionable','finished'] as const).map(value=><Pressable key={value} accessibilityRole="button" accessibilityState={{selected:transferFilter===value}}
+          onPress={()=>setTransferFilter(value)} style={[styles.filter,{flex:1,borderColor:transferFilter===value?color.accent:color.line,backgroundColor:color.surface}]}>
+          <Text style={{color:transferFilter===value?color.ink:color.muted,textAlign:'center'}}>{transferFilterLabels[value]}</Text>
+        </Pressable>)}
+      </View>
+      {(canFinish||canRetry||transfers.some(item=>!finished.has(item.state)))?<View style={[styles.actions,styles.transferActions]}>
+        <View style={styles.transferPrimary}>
+          {canFinish?button('Завершить перенос для всех',()=>resumeMoves('finish'),true):null}
+          {canRetry?button('Повторить переносы с ошибкой',()=>resumeMoves('retry'),true):null}
+        </View>
+        {transfers.some(item=>!finished.has(item.state))?button('Отменить все',cancelAll,true):null}
+      </View>:null}
+      <Text style={{color:color.muted,paddingHorizontal:16,paddingBottom:8}}>Завершённые и отменённые — за последние 7 дней</Text>
+      {transferEta!==undefined?<Text style={{color:color.ink,paddingHorizontal:16,paddingBottom:8}}>{transferEta===null?'Оцениваем время передачи данных…':`До конца передачи данных ≈ ${formatTransferEta(transferEta)}`}</Text>:null}
+      <FlatList data={visibleTransfers} keyExtractor={item=>item.id} contentContainerStyle={styles.content}
+        ListEmptyComponent={<Text style={{color:color.muted}}>{transferFilter==='all'?'Выберите файлы, чтобы начать передачу.':'В этом списке нет передач.'}</Text>}
+        renderItem={({item})=>{
+          const resume=item.state==='paused'||transferErrors.has(item.state)||moveDeletionWait.has(item.state);
+          const actionLabel=item.state==='awaiting_permission'?'Разрешить удаление':item.state==='awaiting_foreground'?'Завершить перенос':resume?'Продолжить':'Пауза';
+          return <View style={[styles.queueItem,{borderColor:color.line}]}>
+            <Text style={[styles.text,ink]}>{item.name}</Text>
+            <Text style={[styles.small,{color:color.muted,marginVertical:8}]}>{item.purpose==='share'?'Подготовка отправки':item.direction==='download'?item.mode==='move'?'Возврат на телефон':'Копирование на устройство':item.mode==='move'?'Перенос':'Копирование'} · {bytes(item.size)}</Text>
+            <View style={{height:3,backgroundColor:color.line}}><View style={{height:3,width:`${Math.max(0,Math.min(100,item.size?item.progress/item.size*100:0))}%`,backgroundColor:color.accent}}/></View>
+            <Text style={{color:color.accent,marginTop:10}}>{stateLabel[item.state]||item.state}</Text>
+            {item.error?<Text style={styles.error}>{item.error}</Text>:null}
+            {hasTransferAction(item)?<View style={styles.transferActions}>
+              <View style={styles.transferPrimary}>{button(actionLabel,()=>safe(async()=>{
+                if(item.state==='awaiting_permission')await ensureMedia();
+                await storage.device.action(item.id,resume?'resume':'pause');
+              }),true)}</View>
+              {button('Отмена',()=>safe(()=>storage.device.action(item.id,'cancel')),true)}
+            </View>:null}
+          </View>;
+        }}/>
+    </>;
   }else if(screen==='trash'){
     body=<>{heading('Корзина',()=>go('settings'))}<FlatList data={trash} keyExtractor={item=>item.id} contentContainerStyle={styles.content} refreshing={loading} onRefresh={()=>load()} onEndReached={()=>{if(cursor&&!loading)load(true);}} ListHeaderComponent={<Text style={[styles.text,{color:color.muted,lineHeight:23,marginBottom:15}]}>Файлы удаляются окончательно через 30 дней. Восстановление вернёт файл в исходную дату.</Text>} renderItem={({item})=><View style={[styles.queueItem,{borderColor:color.line}]}><Text style={[styles.text,ink]}>{item.original_name}</Text><Text style={{color:color.muted,marginVertical:10}}>{bytes(item.size_bytes)}</Text>{button('Восстановить',()=>safe(async()=>{await storage.restore(item);setTrash(old=>old.filter(f=>f.id!==item.id));catalogKey.current='';}),true)}</View>}/></>;
   }else if(screen==='gallery'){
@@ -333,5 +410,7 @@ function StorageApp(){
 }
 
 const styles=StyleSheet.create({
+  transferActions:{flexDirection:'row',alignItems:'flex-start',justifyContent:'space-between',gap:16,marginTop:8},
+  transferPrimary:{flex:1,minWidth:0,gap:8,alignItems:'flex-start'},
   fill:{flex:1,minHeight:0},content:{padding:16},header:{flexDirection:'row',alignItems:'center',gap:8,paddingHorizontal:16,paddingVertical:12},title:{fontSize:24,fontWeight:'600',flex:1,minWidth:0},iconButton:{minWidth:48,minHeight:48,borderWidth:1,borderRadius:5,alignItems:'center',justifyContent:'center'},icon:{fontSize:27},text:{fontSize:15},small:{fontSize:12},input:{borderWidth:1,borderRadius:5,padding:12,marginHorizontal:16,marginVertical:8,fontSize:14},button:{minHeight:49,padding:13,borderRadius:5,alignItems:'center',justifyContent:'center',marginVertical:0},actions:{paddingHorizontal:16,paddingVertical:12},selectionActions:{flexDirection:'row',alignItems:'center',gap:8},toolbar:{flexDirection:'row',alignItems:'center',flexWrap:'wrap',gap:8},filters:{flexDirection:'row',gap:8,paddingHorizontal:16,paddingBottom:8},filter:{minHeight:44,alignItems:'center',justifyContent:'center',paddingHorizontal:8,borderWidth:1,borderRadius:6,minWidth:0},dateButton:{minHeight:44,paddingHorizontal:12,marginHorizontal:16,marginVertical:4,flexDirection:'row',alignItems:'center',gap:8,borderWidth:1,borderRadius:6},dateTitle:{fontSize:17,fontWeight:'600',marginTop:18,marginBottom:10},mediaRow:{flexDirection:'row'},videoLabel:{position:'absolute',right:7,bottom:5,color:'#fff',backgroundColor:'#0008',paddingHorizontal:4},row:{flexDirection:'row',alignItems:'center',minHeight:70,paddingVertical:12,borderBottomWidth:StyleSheet.hairlineWidth},navigation:{flexDirection:'row',borderTopWidth:StyleSheet.hairlineWidth},navItem:{flex:1,minHeight:66,alignItems:'center',justifyContent:'center'},queueItem:{paddingVertical:18,borderBottomWidth:1},error:{color:'#d95151',fontSize:13,lineHeight:20,marginVertical:8},loginTitle:{fontSize:35,fontWeight:'600',lineHeight:40,marginVertical:35},info:{padding:20,marginTop:20},code:{fontSize:32,letterSpacing:6,marginVertical:16},viewerImage:{position:'absolute',top:0,right:0,bottom:0,left:0},viewerTop:{position:'absolute',top:0,left:0,right:0,flexDirection:'row',justifyContent:'space-between',alignItems:'center',paddingHorizontal:12,backgroundColor:'#0007'},viewerBottom:{position:'absolute',bottom:0,left:0,right:0,padding:20,backgroundColor:'#0009'},
 });

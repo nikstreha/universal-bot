@@ -122,6 +122,7 @@ class JobWorker:
 
     async def run(self) -> None:
         async with asyncio.TaskGroup() as tasks:
-            tasks.create_task(self._lane(("finalize", "verify", "thumbnail")))
+            tasks.create_task(self._lane(("finalize", "thumbnail")))
+            tasks.create_task(self._lane(("verify",)))
             tasks.create_task(self._lane(("transcribe",)))
             tasks.create_task(self._maintenance())

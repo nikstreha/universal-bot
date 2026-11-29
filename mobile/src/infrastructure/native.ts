@@ -13,6 +13,7 @@ export const device: DevicePort = {
   shareFiles:(files,sessionId)=>call('shareFiles',files,sessionId),
   openShareBatch:(batchId,sessionId)=>call('openShareBatch',batchId,sessionId),
   transfers:()=>call('transfers'), action:(id,action)=>call('action',id,action),
+  resumeMoveTransfers:(action,sessionId)=>call('resumeMoveTransfers',action,sessionId),
   cancelAllTransfers:sessionId=>call('cancelAllTransfers',sessionId),
   canManageMedia:()=>call('canManageMedia'), requestManageMedia:()=>call('requestManageMedia'),
   immersive:enabled=>bridge.immersive(enabled), preferences:()=>call('preferences'),

@@ -1,7 +1,8 @@
 from dataclasses import asdict
 from typing import Self
+from uuid import UUID
 
-from pydantic import computed_field
+from pydantic import BaseModel, Field, computed_field
 
 from universal_bot.application.query_model.stored_file import StoredFileQueryModel
 from universal_bot.application.query_model.verification import VerificationQueryModel
@@ -91,3 +92,25 @@ class VerificationResponse(ResponseModel):
             else asdict(verification)
         )
         return cls.model_validate(data)
+
+
+class VerificationBatchRequest(BaseModel):
+    file_ids: list[UUID] = Field(min_length=1, max_length=50)
+
+
+class VerificationReference(BaseModel):
+    file_id: UUID
+    verification_id: UUID
+
+
+class VerificationBatchStatusRequest(BaseModel):
+    items: list[VerificationReference] = Field(min_length=1, max_length=50)
+
+
+class VerificationBatchItem(ResponseModel):
+    file_id: str
+    verification: VerificationResponse | None = None
+
+
+class VerificationBatchResponse(ResponseModel):
+    items: list[VerificationBatchItem]

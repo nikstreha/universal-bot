@@ -41,8 +41,8 @@ class StorageBridge(private val context:ReactApplicationContext):ReactContextBas
     private var picker:Promise?=null
     private var managementPromise:Promise?=null
     private var managementSession:String?=null
-    @Volatile private var deleting:String?=null
-    private var deletingSession:String?=null
+    private data class DeletionBatch(val ids:List<String>,val sessionId:String)
+    @Volatile private var deleting:DeletionBatch?=null
     private var deletingRequest:Int?=null
     private var pickerSession:String?=null
     private val selected=mutableMapOf<String,JSONObject>()
@@ -54,6 +54,9 @@ class StorageBridge(private val context:ReactApplicationContext):ReactContextBas
             val active=if(current==null)emptySet() else db.rows(current.getString("userId"),current.getString("baseUrl"))
                 .filter { it.optString("purpose")=="share" && it.optString("state") !in setOf("done","cancelled","kept_local") }.map { it.optString("share_batch") }.toSet()
             FileSharing.cleanup(context,active)
+            if(current!=null)db.rows(current.getString("userId"),current.getString("baseUrl"))
+                .filter { it.getString("state")=="deleting" }
+                .forEach { db.patch(it.getString("id"),JSONObject().put("state","awaiting_foreground").put("verified_at",0L),setOf("deleting")) }
         }
         context.addActivityEventListener(object:BaseActivityEventListener() {
             override fun onActivityResult(activity:Activity,request:Int,result:Int,data:Intent?) {
@@ -89,10 +92,14 @@ class StorageBridge(private val context:ReactApplicationContext):ReactContextBas
                     if(sameSession(session))promise?.resolve("null")
                     else promise?.reject("SESSION_CHANGED","Сессия изменилась")
                 } else if(request==deletingRequest) {
-                    if(sameSession(deletingSession))deleting?.let {
-                        db.patch(it,JSONObject().put("state",if(result==Activity.RESULT_OK)"done" else "kept_local"),setOf("deleting"))
+                    val batch=deleting
+                    secure.withSession {
+                        if(batch!=null && sameSession(batch.sessionId))db.patchAll(batch.ids,
+                            JSONObject().put("state",if(result==Activity.RESULT_OK)"done" else "kept_local"),setOf("deleting"))
                     }
-                    deleting=null;deletingSession=null;deletingRequest=null;TransferScheduler.kick(context)
+                    deleting=null;deletingRequest=null
+                    TransferScheduler.clearFinishNotification(context)
+                    TransferScheduler.kick(context)
                 }
             }
         })
@@ -177,7 +184,8 @@ class StorageBridge(private val context:ReactApplicationContext):ReactContextBas
         if(Fresco.hasBeenInitialized())Fresco.getImagePipeline().clearCaches()
         File(context.filesDir,"downloads").deleteRecursively()
         File(context.filesDir,"shares").deleteRecursively()
-        selected.clear();deleting=null;deletingSession=null;deletingRequest=null
+        selected.clear()
+        Handler(Looper.getMainLooper()).post { previous?.optString("localId")?.let { closeDeletion(it) } }
         context.contentResolver.persistedUriPermissions.forEach {
             val flags=(if(it.isReadPermission)Intent.FLAG_GRANT_READ_URI_PERMISSION else 0) or
                 (if(it.isWritePermission)Intent.FLAG_GRANT_WRITE_URI_PERMISSION else 0)
@@ -223,7 +231,11 @@ class StorageBridge(private val context:ReactApplicationContext):ReactContextBas
             val requested=JSONObject(it as Map<*,*>)
             JSONObject(requireNotNull(selected[requested.getString("uri")]) { "Файл не выбран на устройстве" }.toString())
         }.distinctBy { it.getString("uri") }
-        for(file in list)db.add(file.put("id",UUID.randomUUID().toString()).put("owner_id",owner).put("base_url",current.getString("baseUrl").trimEnd('/')).put("state","queued").put("mode",mode).put("direction","upload").put("progress",0).put("error","").put("file_id",""))
+        val batch=if(mode=="move") UUID.randomUUID().toString() else ""
+        secure.withSession {
+            require(sameSession(current.getString("localId"))) { "Сессия изменилась" }
+            db.addAll(list.map { it.put("id",UUID.randomUUID().toString()).put("owner_id",owner).put("base_url",current.getString("baseUrl").trimEnd('/')).put("state","queued").put("mode",mode).put("direction","upload").put("progress",0).put("error","").put("file_id","").put("move_batch",batch) })
+        }
         Handler(Looper.getMainLooper()).post { TransferScheduler.kick(context) };null
     }
     private fun queueDownloads(sources:List<JSONObject>,mode:String,sharing:Boolean,sessionId:String):String? {
@@ -295,13 +307,47 @@ class StorageBridge(private val context:ReactApplicationContext):ReactContextBas
     @ReactMethod fun action(id:String,action:String,promise:Promise)=async(promise) {
         val row=db.get(id)?:return@async null
         require(belongsToSession(row))
-        val state=row.getString("state")
-        require(state !in setOf("deleting","done","kept_local","cancelled")) { "Действие для этой передачи недоступно" }
         require(action in setOf("pause","resume","cancel"))
-        when(action) {
-            "pause"->db.patch(id,"paused")
-            "resume"->db.patch(id,"queued")
-            "cancel"->{db.patch(id,"cancelled");TransferEngine.discardPendingDownload(context,row);if(row.optString("upload_id").isNotBlank())try { api().request("/uploads/${row.getString("upload_id")}","DELETE") } catch (_:Exception) { }}
+        val changed=secure.withSession {
+            val latest=db.get(id)?:return@withSession false
+            require(belongsToSession(latest))
+            val state=latest.getString("state")
+            if(state in setOf("deleting","done","kept_local","cancelled"))return@withSession false
+            val next=when(action) {
+                "pause" -> "paused"
+                "resume" -> when(state) {
+                    "awaiting_foreground" -> state
+                    "awaiting_permission" -> "uploaded"
+                    else -> "queued"
+                }
+                else -> "cancelled"
+            }
+            db.patch(id,JSONObject().put("state",next).put("error",""),setOf(state))
+        }
+        require(changed) { "Действие для этой передачи недоступно" }
+        if(action=="cancel") {
+            TransferEngine.discardPendingDownload(context,row)
+            if(row.optString("upload_id").isNotBlank())try { api().request("/uploads/${row.getString("upload_id")}","DELETE") } catch (_:Exception) { }
+        }
+        Handler(Looper.getMainLooper()).post { TransferScheduler.kick(context) };null
+    }
+    @ReactMethod fun resumeMoveTransfers(action:String,sessionId:String,promise:Promise)=async(promise) {
+        require(action in setOf("finish","retry"))
+        secure.withSession {
+            require(sameSession(sessionId)) { "Сессия изменилась" }
+            val current=credentials()
+            val eligible=if(action=="finish")TransferEngine.DELETION_WAIT else TransferEngine.RETRYABLE
+            db.rows(current.getString("userId"),current.getString("baseUrl")).forEach { row ->
+                val state=row.getString("state")
+                if(row.optString("direction")=="upload" && row.optString("mode")=="move" && state in eligible) {
+                    val next=when(state) {
+                        "awaiting_foreground" -> state
+                        "awaiting_permission" -> "uploaded"
+                        else -> "queued"
+                    }
+                    db.patch(row.getString("id"),JSONObject().put("state",next).put("error",""),setOf(state))
+                }
+            }
         }
         Handler(Looper.getMainLooper()).post { TransferScheduler.kick(context) };null
     }
@@ -322,9 +368,8 @@ class StorageBridge(private val context:ReactApplicationContext):ReactContextBas
             if(it.optString("purpose")=="share")FileSharing.file(context,it).delete()
         }
         Handler(Looper.getMainLooper()).post {
-            if(sameSession(sessionId) && cancelled.any { it.getString("id")==deleting }) {
-                deletingRequest?.let { code -> try { context.currentActivity?.finishActivity(code) } catch (_:Exception) { } }
-                deleting=null;deletingSession=null;deletingRequest=null
+            if(sameSession(sessionId) && cancelled.any { it.getString("id") in deleting?.ids.orEmpty() }) {
+                closeDeletion(sessionId)
             }
         }
         null
@@ -359,42 +404,89 @@ class StorageBridge(private val context:ReactApplicationContext):ReactContextBas
         val current=secure.read("session")?:return false
         return row.getString("owner_id")==current.getString("userId") && row.optString("base_url")==current.getString("baseUrl").trimEnd('/')
     }
-    fun deleteVerified(row:JSONObject,sessionId:String,continuing:()->Boolean):Boolean {
-        if(!continuing() || !sameSession(sessionId) || !belongsToSession(row))return false
-        val fresh=db.get(row.getString("id"))?:return false
-        if(fresh.optString("mode")!="move" || fresh.optString("direction")!="upload" ||
-            fresh.optString("file_id").isBlank() || fresh.optString("state")!="verifying" ||
-            fresh.optString("sha256")!=row.optString("sha256") || fresh.optString("uri")!=row.optString("uri"))return false
-        if(context.currentActivity==null || context.lifecycleState!=LifecycleState.RESUMED)return false
-        val id=row.getString("id")
-        if(deleting!=null)return false
-        val source=Uri.parse(row.getString("uri"))
-        val media=if(source.authority=="media")source else try { MediaStore.getMediaUri(context,source) } catch (_:Exception) { null }
-        if(!db.patch(id,JSONObject().put("state","deleting"),TransferEngine.RUNNABLE))return false
-        deleting=id;deletingSession=sessionId
+    private fun closeDeletion(sessionId:String) {
+        if(deleting?.sessionId!=sessionId)return
+        deletingRequest?.let { code -> try { context.currentActivity?.finishActivity(code) } catch (_:Exception) { } }
+        deleting=null;deletingRequest=null
+    }
+
+    fun canDeleteBatch():Boolean = deleting==null && context.currentActivity!=null && context.lifecycleState==LifecycleState.RESUMED
+
+    private fun stillReady(row:JSONObject):Boolean {
+        val current=db.get(row.getString("id"))?:return false
+        return belongsToSession(current) && current.optString("state")=="awaiting_foreground" &&
+            current.optString("mode")=="move" && current.optString("direction")=="upload" &&
+            current.optString("file_id").isNotBlank() && current.optString("file_id")==row.optString("file_id") &&
+            current.optString("sha256")==row.optString("sha256") && current.optString("uri")==row.optString("uri") &&
+            current.optString("verification_id")==row.optString("verification_id") && current.optLong("verified_at")==row.optLong("verified_at")
+    }
+
+    fun deleteVerifiedBatch(rows:List<JSONObject>,sessionId:String,continuing:()->Boolean):Boolean {
+        if(rows.isEmpty() || !continuing() || !canDeleteBatch() || !sameSession(sessionId))return false
+        val entries=rows.map { row ->
+            val uri=Uri.parse(row.getString("uri"))
+            val media=if(uri.authority==MediaStore.AUTHORITY)uri else try { MediaStore.getMediaUri(context,uri) } catch (_:Exception) { null }
+            Triple(row,uri,media)
+        }
+        val batch=DeletionBatch(rows.map { it.getString("id") },sessionId)
+        deleting=batch
         Handler(Looper.getMainLooper()).post {
-            if(!continuing() || !sameSession(sessionId) || !belongsToSession(row) || db.get(id)?.optString("state")!="deleting") {
-                db.patch(id,JSONObject().put("state","awaiting_foreground"),setOf("deleting"))
-                deleting=null;deletingSession=null;return@post
-            }
-            val activity=context.currentActivity
-            if(activity==null) { deleting=null;deletingSession=null;db.patch(id,"awaiting_foreground");return@post }
-            try {
-                if(media!=null) {
-                    deleting=id
-                    val request=MediaStore.createDeleteRequest(context.contentResolver,listOf(media))
+            secure.withSession {
+                if(deleting!==batch)return@withSession
+                val activity=context.currentActivity
+                if(!continuing() || !sameSession(sessionId) || activity==null || context.lifecycleState!=LifecycleState.RESUMED) {
+                    deleting=null
+                    return@withSession
+                }
+                val ready=entries.filter { (row,_,_) -> stillReady(row) }
+                val claimed=db.patchAll(ready.map { it.first.getString("id") },JSONObject().put("state","deleting"),setOf("awaiting_foreground")).toSet()
+                val mediaById=mutableMapOf<String,Uri>()
+                val documents=mutableMapOf<String,Uri>()
+                for((row,source,media) in ready) {
+                    val id=row.getString("id")
+                    if(id !in claimed)continue
+                    if(media!=null)mediaById[id]=media
+                    else documents[id]=source
+                }
+                if(documents.isNotEmpty())deleteDocuments(documents,sessionId)
+                if(mediaById.isEmpty()) {
+                    deleting=null
+                    TransferScheduler.kick(context)
+                    return@withSession
+                }
+                deleting=DeletionBatch(mediaById.keys.toList(),sessionId)
+                try {
+                    val request=MediaStore.createDeleteRequest(context.contentResolver,mediaById.values.distinct())
                     val code=deletionCodes.getAndIncrement()
                     require(code<=65535) { "Перезапустите приложение перед следующим удалением" }
                     deletingRequest=code
                     activity.startIntentSenderForResult(request.intentSender,code,null,0,0,0)
-                } else if(DocumentsContract.isDocumentUri(context,source)) {
-                    val removed=DocumentsContract.deleteDocument(context.contentResolver,source)
-                    db.patch(id,if(removed)"done" else "kept_local");deleting=null;deletingSession=null
-                } else { deleting=null;deletingSession=null;db.patch(id,"awaiting_permission") }
-            } catch (_:SecurityException) { deleting=null;deletingSession=null;db.patch(id,"awaiting_permission")
-            } catch (_:Exception) { deleting=null;deletingSession=null;db.patch(id,"kept_local") }
+                    TransferScheduler.clearFinishNotification(context)
+                } catch (_:Exception) {
+                    db.patchAll(mediaById.keys.toList(),JSONObject().put("state","awaiting_permission"),setOf("deleting"))
+                    deleting=null;deletingRequest=null
+                    TransferScheduler.kick(context)
+                }
+            }
         }
         return true
+    }
+
+    private fun deleteDocuments(documents:Map<String,Uri>,sessionId:String) {
+        executor.execute {
+            for((id,uri) in documents)secure.withSession {
+                if(!sameSession(sessionId) || db.get(id)?.optString("state")!="deleting")return@withSession
+                val state=try {
+                    when {
+                        !DocumentsContract.isDocumentUri(context,uri) -> "awaiting_permission"
+                        DocumentsContract.deleteDocument(context.contentResolver,uri) -> "done"
+                        else -> "kept_local"
+                    }
+                } catch (_:SecurityException) { "awaiting_permission" } catch (_:Exception) { "kept_local" }
+                db.patch(id,JSONObject().put("state",state),setOf("deleting"))
+            }
+            Handler(Looper.getMainLooper()).post { TransferScheduler.kick(context) }
+        }
     }
     override fun onHostResume() {
         TransferScheduler.kick(context)

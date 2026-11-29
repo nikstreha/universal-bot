@@ -15,15 +15,30 @@ import java.io.FileNotFoundException
 import java.io.InputStream
 import java.io.RandomAccessFile
 import java.security.MessageDigest
+import java.time.Instant
 import java.util.UUID
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 private class TransferStoppedException : Exception("Transfer stopped")
 
 class TransferEngine(private val context:Context, private val stopped:()->Boolean = {false}) {
     companion object {
-        val RUNNABLE=setOf("queued","preparing","uploading","verifying","waiting_network","awaiting_foreground","removing_server")
-        private val running=AtomicBoolean(false)
+        private val TRANSFER_STATES=setOf("queued","preparing","uploading","verifying","waiting_network","removing_server")
+        private val FOLLOWUP_STATES=setOf("finalizing","uploaded","checking_move","awaiting_foreground")
+        val RUNNABLE=TRANSFER_STATES+FOLLOWUP_STATES
+        val RETRYABLE=setOf("failed","needs_source","access_revoked")
+        val DELETION_WAIT=setOf("awaiting_foreground","awaiting_permission")
+        const val MOVE_BATCH_SIZE=50
+        fun freshCheck(at:Long):Boolean = System.currentTimeMillis()-at in 0L..300_000L
+        private val runLock=Any()
+        private var running=false
+        private var wakeRequested=false
+        fun wakeRunning():Boolean = synchronized(runLock) {
+            if(running)wakeRequested=true
+            running
+        }
         fun hash(stream:InputStream, active:()->Boolean = {true}):Pair<String,Long> {
             val digest=MessageDigest.getInstance("SHA-256");var size=0L
             val buffer=ByteArray(1024*1024)
@@ -55,6 +70,10 @@ class TransferEngine(private val context:Context, private val stopped:()->Boolea
     private fun update(id:String,vararg values:Pair<String,Any>):Boolean = secure.withSession {
         if(!active(id))false else db.patch(id,JSONObject().apply { values.forEach { put(it.first,it.second) } },RUNNABLE)
     }
+    private fun transition(row:JSONObject,vararg values:Pair<String,Any>):Boolean = secure.withSession {
+        val id=row.getString("id")
+        active(id) && db.patch(id,JSONObject().apply { values.forEach { put(it.first,it.second) } },setOf(row.getString("state")))
+    }
     private fun source(row:JSONObject):InputStream {
         val uri=Uri.parse(row.getString("uri"))
         require(uri.scheme=="content") { "Неверный источник файла" }
@@ -62,36 +81,212 @@ class TransferEngine(private val context:Context, private val stopped:()->Boolea
     }
     private fun session()=SecureStore(context).read("session")?:throw ApiException("AUTH_REQUIRED","Войдите через Telegram",401)
     fun run():Boolean {
-        if(!running.compareAndSet(false,true))return false
-        var retry=false
+        synchronized(runLock) {
+            if(running) { wakeRequested=true;return false }
+            running=true;wakeRequested=false
+        }
+        var ownsRun=true
         try {
             val credentials=session()
             executionSession=credentials.getString("localId")
             val api=Api(credentials.getString("baseUrl"),credentials.getString("token"),transfer=true)
-            for(row in db.rows(credentials.getString("userId"), credentials.getString("baseUrl"))) {
-                val id=row.getString("id")
-                if(!active(id))continue
-                try {
-                    if(row.optString("direction")=="download") download(row,api) else upload(row,api)
-                    if(db.get(id)?.optString("state")=="deleting")break
-                } catch (_:TransferStoppedException) { continue
-                } catch (error:ApiException) {
-                    val state=when {
-                        error.status==401 -> "waiting_auth"
-                        error.status==403 -> "access_revoked"
-                        error.status==429 || error.status>=500 -> "waiting_network"
-                        else -> "failed"
+            val executor=Executors.newSingleThreadExecutor()
+            try {
+                do {
+                    val retry=runPass(credentials,api,executor)
+                    val again=synchronized(runLock) {
+                        if(!retry && !stopped() && wakeRequested) { wakeRequested=false;true }
+                        else { ownsRun=false;running=false;false }
                     }
-                    update(id,"state" to state,"error" to error.message)
-                    if(state=="waiting_network")retry=true
-                } catch (_:SecurityException) { update(id,"state" to "needs_source","error" to "Нет доступа к исходному файлу")
-                } catch (_:FileNotFoundException) { update(id,"state" to "needs_source","error" to "Исходный файл недоступен")
-                } catch (_:java.io.IOException) { update(id,"state" to "waiting_network","error" to "Нет соединения или сервер недоступен"); retry=true
-                } catch (error:Exception) { update(id,"state" to "failed","error" to (error.message?:"Ошибка передачи")) }
-            }
+                    if(!again)return retry
+                } while(true)
+            } finally { executor.shutdownNow() }
         } catch (_:Exception) { return false }
-        finally { running.set(false) }
-        return retry
+        finally { if(ownsRun)synchronized(runLock) { running=false } }
+    }
+
+    private fun runPass(credentials:JSONObject,api:Api,executor:ExecutorService):Boolean {
+        val transferFinished=AtomicBoolean(false)
+        val followups=executor.submit<Boolean> { followUploads(credentials,api,transferFinished) }
+        var retry=false
+        try {
+            for(row in sessionRows(credentials)) {
+                if(row.getString("state") !in TRANSFER_STATES || !active(row.getString("id")))continue
+                val needsRetry=runStep(listOf(row)) {
+                    if(row.optString("direction")=="download")download(row,api) else upload(row,api)
+                }
+                if(needsRetry) { retry=true;break }
+            }
+        } finally { transferFinished.set(true) }
+        return followups.get() || retry
+    }
+    private fun sessionRows(credentials:JSONObject)=db.rows(credentials.getString("userId"),credentials.getString("baseUrl"))
+
+    private fun runStep(rows:List<JSONObject>,step:()->Unit):Boolean {
+        val failure=try { step();return false } catch (_:TransferStoppedException) { return false
+        } catch (error:ApiException) {
+            val state=when {
+                error.status==401 -> "waiting_auth"
+                error.status==403 -> "access_revoked"
+                error.status==429 || error.status>=500 -> "waiting_network"
+                else -> "failed"
+            }
+            state to error.message
+        } catch (_:SecurityException) { "needs_source" to "Нет доступа к исходному файлу"
+        } catch (_:FileNotFoundException) { "needs_source" to "Исходный файл недоступен"
+        } catch (_:java.io.IOException) { "waiting_network" to "Нет соединения или сервер недоступен"
+        } catch (error:Exception) { "failed" to (error.message?:"Ошибка передачи") }
+        for(row in rows) {
+            val id=row.getString("id")
+            if(row.getString("state") in TRANSFER_STATES) {
+                update(id,"state" to failure.first,"error" to failure.second)
+            } else if(failure.first!="waiting_network") {
+                transition(row,"state" to failure.first,"error" to failure.second)
+            }
+        }
+        return failure.first=="waiting_network"
+    }
+
+    private fun followUploads(credentials:JSONObject,api:Api,transferFinished:AtomicBoolean):Boolean {
+        while(!stopped() && secure.read("session")?.optString("localId")==executionSession) {
+            val rows=sessionRows(credentials)
+            val finalizing=rows.filter { it.getString("state")=="finalizing" }
+            val checking=rows.filter { it.getString("state")=="checking_move" }
+            for(row in finalizing) {
+                if(!active(row.getString("id")))continue
+                if(runStep(listOf(row)) {
+                    completeUpload(row,api.request("/uploads/${ServerPolicy.uuid(row.getString("upload_id"))}"))
+                })return true
+            }
+            if(checking.isNotEmpty()) {
+                val batch=checking.filter { it.optString("verification_key")==checking.first().optString("verification_key") }.take(MOVE_BATCH_SIZE)
+                if(runStep(batch) { checkBatch(api,batch) })return true
+            } else {
+                val batch=nextMoveBatch(rows,transferFinished.get())
+                if(batch.isNotEmpty()) {
+                    secure.withSession {
+                        val ids=batch.map { it.getString("id") }.filter(::active)
+                        val changes=JSONObject().put("state","checking_move").put("verification_key",UUID.randomUUID().toString())
+                            .put("verification_id","").put("verified_at",0L)
+                        db.patchAll(ids,changes,setOf("uploaded"))
+                    }
+                    continue
+                }
+            }
+            val after=sessionRows(credentials)
+            when(prepareDeletion(api,after)) {
+                DeletionProgress.RETRY -> return true
+                DeletionProgress.CHANGED -> {
+                    TransferScheduler.updateFinishNotification(context,credentials.getString("localId"),sessionRows(credentials))
+                    continue
+                }
+                DeletionProgress.NONE -> TransferScheduler.updateFinishNotification(context,credentials.getString("localId"),after)
+            }
+            if(transferFinished.get() && after.none { it.getString("state") in setOf("finalizing","uploaded","checking_move") })return false
+            Thread.sleep(1500)
+        }
+        return false
+    }
+
+    private fun nextMoveBatch(rows:List<JSONObject>,transferFinished:Boolean):List<JSONObject> {
+        // A failed or paused transfer must not hold up the last partial batch.
+        val remaining=rows.filter { it.getString("state")=="finalizing" || !transferFinished && it.getString("state") in TRANSFER_STATES }
+            .map { it.optString("move_batch") }.toSet()
+        return rows.filter { it.getString("state")=="uploaded" }.groupBy { it.optString("move_batch") }
+            .values.firstOrNull { it.size>=MOVE_BATCH_SIZE || it.first().optString("move_batch") !in remaining }
+            ?.take(MOVE_BATCH_SIZE).orEmpty()
+    }
+
+    private fun checkBatch(api:Api,rows:List<JSONObject>) {
+        val pending=rows.filter { active(it.getString("id")) }
+        if(pending.isEmpty())return
+        val missingIds=pending.filter { it.optString("verification_id").isBlank() }
+        val requested=missingIds.ifEmpty { pending }
+        val results=if(missingIds.isNotEmpty()) {
+            val fileIds=JSONArray(requested.map { ServerPolicy.uuid(it.getString("file_id")) })
+            val response=api.request("/files/verifications/batch","POST",JSONObject().put("file_ids",fileIds),mapOf("Idempotency-Key" to rows.first().getString("verification_key")))
+            readChecks(response)
+        } else getChecks(api,requested)
+        for(row in requested) {
+            val fileId=row.getString("file_id")
+            val result=results[fileId]
+            if(result!=null && result.optString("file_id")==fileId && result.optString("operation_key")==row.getString("verification_key")) {
+                val verificationId=ServerPolicy.uuid(result.getString("id"))
+                if(row.optString("verification_id").isNotBlank() && verificationId!=row.getString("verification_id")) {
+                    transition(row,"state" to "failed","error" to "Сервер вернул другую проверку")
+                    continue
+                }
+                if(result.getString("state") in setOf("queued","running")) {
+                    if(row.optString("verification_id").isBlank())transition(row,"verification_id" to verificationId)
+                    continue
+                }
+                if(verifiedCopy(row,result)) {
+                    val checked=Instant.parse(result.getString("checked_at")).toEpochMilli()
+                    transition(row,"state" to "awaiting_foreground","verification_id" to verificationId,"verified_at" to checked,"error" to "")
+                    continue
+                }
+            }
+            transition(row,"state" to "failed","error" to "Серверная копия не прошла проверку")
+        }
+    }
+
+    private fun getChecks(api:Api,rows:List<JSONObject>):Map<String,JSONObject?> {
+        val items=JSONArray(rows.map { JSONObject()
+            .put("file_id",ServerPolicy.uuid(it.getString("file_id")))
+            .put("verification_id",ServerPolicy.uuid(it.getString("verification_id"))) })
+        return readChecks(api.request("/files/verifications/batch/status","POST",JSONObject().put("items",items)))
+    }
+
+    private fun readChecks(response:JSONObject):Map<String,JSONObject?> {
+        val items=response.getJSONArray("items")
+        return (0 until items.length()).associate { index ->
+            val item=items.getJSONObject(index)
+            item.getString("file_id") to item.optJSONObject("verification")
+        }
+    }
+
+    private fun verifiedCopy(row:JSONObject,result:JSONObject):Boolean =
+        result.optString("state")=="succeeded" && result.optString("integrity")=="verified" &&
+        result.optString("file_id")==row.getString("file_id") && result.optString("operation_key")==row.getString("verification_key") &&
+        result.optString("observed_sha256")==row.getString("sha256") && result.optLong("observed_size",-1)==row.getLong("size")
+
+    private enum class DeletionProgress { NONE, CHANGED, RETRY }
+
+    private fun prepareDeletion(api:Api,rows:List<JSONObject>):DeletionProgress {
+        val bridge=StorageBridge.instance ?: return DeletionProgress.NONE
+        if(!bridge.canDeleteBatch())return DeletionProgress.NONE
+        val checking=rows.filter { it.getString("state")=="checking_move" }.map { it.optString("verification_key") }.toSet()
+        val candidates=rows.filter { it.getString("state")=="awaiting_foreground" && it.optString("verification_key") !in checking }
+        val batch=candidates.firstOrNull()?.let { first -> candidates.filter { it.optString("verification_key")==first.optString("verification_key") }.take(MOVE_BATCH_SIZE) }.orEmpty()
+        if(batch.isEmpty())return DeletionProgress.NONE
+        // Refresh old checks when returning to the app. Large originals may take
+        // longer to hash, so confirm that the server record is still active afterwards.
+        val expired=batch.filter { !freshCheck(it.optLong("verified_at")) || it.optString("verification_id").isBlank() }
+        expired.forEach { transition(it,"state" to "uploaded") }
+        val ready=mutableListOf<JSONObject>()
+        for(row in batch-expired.toSet()) {
+            runStep(listOf(row)) {
+                val id=row.getString("id")
+                val (sha,size)=try { hash(source(row)) { active(id) && bridge.canDeleteBatch() } }
+                    catch (error:java.io.IOException) { throw FileNotFoundException(error.message) }
+                check(sha==row.getString("sha256") && size==row.getLong("size")) { "Оригинал изменился. Удаление остановлено" }
+                ready.add(row)
+            }
+        }
+        var changed=expired.isNotEmpty()
+        if(ready.isNotEmpty() && bridge.canDeleteBatch()) {
+            if(runStep(ready) {
+                val results=getChecks(api,ready)
+                val confirmed=ready.filter { row ->
+                    val result=results[row.getString("file_id")]
+                    val valid=result!=null && result.optString("id")==row.getString("verification_id") && verifiedCopy(row,result)
+                    if(!valid)transition(row,"state" to "failed","error" to "Серверная копия больше недоступна")
+                    valid
+                }
+                changed=bridge.deleteVerifiedBatch(confirmed,requireNotNull(executionSession)) { !stopped() } || changed
+            })return DeletionProgress.RETRY
+        }
+        return if(changed)DeletionProgress.CHANGED else DeletionProgress.NONE
     }
     private fun upload(row:JSONObject,api:Api) {
         val id=row.getString("id")
@@ -130,25 +325,17 @@ class TransferEngine(private val context:Context, private val stopped:()->Boolea
             if(!active(id))return
             status=api.request("/uploads/$uploadId/complete","POST",JSONObject())
         }
-        if(!update(id,"state" to "verifying"))return
-        while(active(id) && status.getString("state")=="verifying") { Thread.sleep(1500);status=api.request("/uploads/$uploadId") }
-        if(!active(id))return
-        if(status.getString("state")!="completed")throw IllegalStateException("Сохранение не завершено: "+status.optString("error",status.getString("state")))
+        if(status.getString("state")=="verifying") { update(id,"state" to "finalizing");return }
+        db.get(id)?.takeIf { it.getString("state") in TRANSFER_STATES }?.let { completeUpload(it,status) }
+    }
+
+    private fun completeUpload(row:JSONObject,status:JSONObject) {
+        val state=status.getString("state")
+        if(state=="verifying")return
+        check(state=="completed") { "Сохранение не завершено: "+status.optString("error",state) }
         val fileId=ServerPolicy.uuid(status.getString("file_id"))
-        if(!update(id,"file_id" to fileId,"progress" to row.getLong("size")))return
-        row.put("file_id",fileId)
-        if(row.getString("mode")=="copy") { update(id,"state" to "done");return }
-        // A resumed deletion always obtains a new server-side integrity check.
-        val check=api.request("/files/$fileId/verifications","POST",JSONObject(),mapOf("Idempotency-Key" to UUID.randomUUID().toString()))
-        var result=check
-        while(active(id) && result.getString("state") in setOf("queued","running")) { Thread.sleep(1500);result=api.request("/files/$fileId/verifications/"+check.getString("id")) }
-        if(!active(id))return
-        if(result.getString("state")!="succeeded" || result.optString("integrity")!="verified" || result.optString("file_id")!=fileId || result.optString("observed_sha256")!=row.getString("sha256") || result.optLong("observed_size",-1)!=row.getLong("size"))throw IllegalStateException("Серверная копия не прошла проверку")
-        val (actual,size)=hash(source(row)) { active(id) }
-        if(actual!=row.getString("sha256") || size!=row.getLong("size"))throw IllegalStateException("Оригинал изменился. Удаление остановлено")
-        if(!active(id))return
-        val bridge=StorageBridge.instance
-        if(bridge==null || !bridge.deleteVerified(row,requireNotNull(executionSession)) { !stopped() }) update(id,"state" to "awaiting_foreground")
+        val next=if(row.getString("mode")=="copy")"done" else "uploaded"
+        transition(row,"file_id" to fileId,"progress" to row.getLong("size"),"state" to next,"error" to "")
     }
     private fun download(row:JSONObject,api:Api) {
         val id=ServerPolicy.uuid(row.getString("id"))

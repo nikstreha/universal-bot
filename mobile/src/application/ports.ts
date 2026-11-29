@@ -21,6 +21,7 @@ export interface DevicePort {
   openShareBatch(batchId: string, sessionId: string): Promise<void>;
   transfers(): Promise<Transfer[]>;
   action(id: string, action: 'pause'|'resume'|'cancel'): Promise<void>;
+  resumeMoveTransfers(action: 'finish'|'retry', sessionId: string): Promise<void>;
   cancelAllTransfers(sessionId: string): Promise<void>;
   canManageMedia(): Promise<boolean>;
   requestManageMedia(): Promise<void>;

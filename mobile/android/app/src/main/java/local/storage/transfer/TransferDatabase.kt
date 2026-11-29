@@ -50,18 +50,24 @@ class TransferDatabase(context: Context) : SQLiteOpenHelper(context, "transfer.s
         }
     }
     @Synchronized fun patch(id: String, changes: JSONObject, allowed: Set<String>? = null): Boolean {
+        return patchAll(listOf(id),changes,allowed).isNotEmpty()
+    }
+    @Synchronized fun patchAll(ids: List<String>, changes: JSONObject, allowed: Set<String>? = null): List<String> {
         val db = writableDatabase; db.beginTransaction()
         try {
-            val row = get(id) ?: return false
-            if(allowed != null && row.getString("state") !in allowed) return false
-            val wasTerminal = row.getString("state") in TERMINAL
-            changes.keys().forEach { row.put(it, changes.get(it)) }
-            db.update("transfer", ContentValues().apply {
-                put("state",row.getString("state")); put("payload",row.toString())
-                if (row.getString("state") !in TERMINAL) putNull("finished_at")
-                else if (!wasTerminal) put("finished_at", System.currentTimeMillis())
-            }, "id=?",arrayOf(id))
-            db.setTransactionSuccessful(); return true
+            val changed=ids.filter { id ->
+                val row=get(id)?:return@filter false
+                if(allowed!=null && row.getString("state") !in allowed)return@filter false
+                val wasTerminal=row.getString("state") in TERMINAL
+                changes.keys().forEach { row.put(it,changes.get(it)) }
+                db.update("transfer",ContentValues().apply {
+                    put("state",row.getString("state"));put("payload",row.toString())
+                    if(row.getString("state") !in TERMINAL)putNull("finished_at")
+                    else if(!wasTerminal)put("finished_at",System.currentTimeMillis())
+                },"id=?",arrayOf(id))>0
+            }
+            db.setTransactionSuccessful()
+            return changed
         } finally { db.endTransaction() }
     }
     fun patch(id: String, state: String) = patch(id, JSONObject().put("state",state))
