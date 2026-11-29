@@ -10,26 +10,29 @@ import {storage} from '../composition';
 import {DeviceMediaPicker} from './DeviceMediaPicker';
 import {ActionSheet, type ActionSheetModel} from './ActionSheet';
 import {GridControls, MediaGrid, type MediaGridItem, type GridAnchor} from './MediaGrid';
-import type {Collection, DeviceFile, Profile, Session, StoredFile, Theme, Transfer} from '../domain/models';
+import type {CatalogOrder, Collection, DeviceFile, Profile, Session, StoredFile, Theme, Transfer} from '../domain/models';
 
 type Screen='gallery'|'files'|'queue'|'settings'|'trash'|'picker'|'device'|'viewer';
+type GalleryKind='all'|'photo'|'video';
 const Video=requireNativeComponent<ViewProps & {source:{uri:string;headers:Record<string,string>}}>('StorageVideo');
 const bytes=(value:number)=>value>=1024**3?(value/1024**3).toFixed(1)+' ГБ':value>=1024**2?(value/1024**2).toFixed(1)+' МБ':Math.round(value/1024)+' КБ';
 const dateLabel=(value:string)=>new Date(value+'T12:00:00').toLocaleDateString('ru-RU',{day:'numeric',month:'long',year:'numeric'});
 const stateLabel:Record<string,string>={queued:'В очереди',preparing:'Подготовка',uploading:'Передача',verifying:'Проверяем копию',done:'Готово',waiting_network:'Ожидаем соединения',waiting_auth:'Войдите повторно',access_revoked:'Доступ отозван',needs_source:'Нет доступа к исходнику',awaiting_foreground:'Откройте приложение для завершения',awaiting_permission:'Нужно разрешение удаления',removing_server:'Убираем серверную копию',deleting:'Удаляем оригинал',kept_local:'Оригинал оставлен',paused:'Пауза',cancelled:'Отменено',failed:'Ошибка'};
 const finished=new Set(['done','kept_local','cancelled']);
+const galleryOrderLabels:Record<CatalogOrder,string>={desc:'Сначала новые',asc:'Сначала старые'};
 
 export default function App(){return <SafeAreaProvider><StorageApp/></SafeAreaProvider>;}
 function StorageApp(){
   const insets=useSafeAreaInsets(),system=useColorScheme();
   const [theme,setTheme]=useState<Theme>('system'),[columns,setColumns]=useState(3);
+  const [galleryOrder,setGalleryOrder]=useState<CatalogOrder>('desc');
   const dark=theme==='dark'||theme==='system'&&system==='dark';
   const color=useMemo(()=>dark?{bg:'#171717',surface:'#202020',ink:'#F2F2F2',muted:'#A5A5A5',line:'#363636',accent:'#FF9138',buttonInk:'#171717'}:{bg:'#FFFFFF',surface:'#F5F5F5',ink:'#202020',muted:'#777777',line:'#E3E3E3',accent:'#CE3036',buttonInk:'#FFFFFF'},[dark]);
   const [session,setSession]=useState<Session|null>(null),[booting,setBooting]=useState(true),[screen,setScreen]=useState<Screen>('gallery');
   const [baseUrl,setBaseUrl]=useState(''),[loginCode,setLoginCode]=useState(''),[attempt,setAttempt]=useState(false),[denied,setDenied]=useState(false),[requestStatus,setRequestStatus]=useState('not_requested');
   const [profile,setProfile]=useState<Profile|null>(null),[error,setError]=useState(''),[loading,setLoading]=useState(false),[catalogDirty,setCatalogDirty]=useState(false);
   const [media,setMedia]=useState<StoredFile[]>([]),[documents,setDocuments]=useState<StoredFile[]>([]),[trash,setTrash]=useState<StoredFile[]>([]);
-  const [queries,setQueries]=useState({media:'',files:''}),[dates,setDates]=useState({media:'',files:''}),[kind,setKind]=useState('all');
+  const [queries,setQueries]=useState({media:'',files:''}),[dates,setDates]=useState({media:'',files:''}),[kind,setKind]=useState<GalleryKind>('all');
   const [cursor,setCursor]=useState<string|null>(null),[revision,setRevision]=useState(0),[transfers,setTransfers]=useState<Transfer[]>([]);
   const [picked,setPicked]=useState<DeviceFile[]>([]),[selection,setSelection]=useState<Set<string>>(new Set()),[mode,setMode]=useState<'copy'|'move'>('copy');
   const [viewer,setViewer]=useState(0),[viewerControls,setViewerControls]=useState(true),[zoom,setZoom]=useState(1),[pan,setPan]=useState({x:0,y:0});
@@ -39,13 +42,16 @@ function StorageApp(){
   const pickerOrigin=useRef<Screen>('gallery');
   const galleryAnchor=useRef<GridAnchor|undefined>(undefined);
   const currentSession=useRef(session);currentSession.current=session;
+  const currentScreen=useRef(screen);currentScreen.current=screen;
   const collection:Collection=screen==='files'?'files':'media';
+  const isGallery=screen==='gallery'||screen==='viewer';
+  const requestedCatalog=JSON.stringify([isGallery?'gallery':screen,queries[collection],dates[collection],revision,isGallery?[galleryOrder,kind]:null]);
   const active=media[viewer];
   const notify=(e:unknown)=>Alert.alert('storage',e instanceof Error?e.message:'Не удалось выполнить действие');
   const safe=(action:()=>Promise<unknown>)=>{action().catch(notify);};
   const go=(next:Screen)=>{if(next!=='gallery'){setServerSelected(new Map());setServerSelecting(false);}if(next==='settings')lastScreen.current=screen;setScreen(next);setSheet(null);};
 
-  useEffect(()=>{(async()=>{const prefs=await storage.device.preferences();setTheme(prefs.theme as Theme);setColumns(Math.max(2,Math.min(6,prefs.columns)));setBaseUrl(prefs.baseUrl);const restored=await storage.restoreSession();setSession(restored);})().catch(notify).finally(()=>setBooting(false));},[]);
+  useEffect(()=>{(async()=>{const prefs=await storage.device.preferences();setTheme(prefs.theme as Theme);setColumns(Math.max(2,Math.min(6,prefs.columns)));setGalleryOrder(prefs.galleryOrder==='asc'?'asc':'desc');setBaseUrl(prefs.baseUrl);const restored=await storage.restoreSession();setSession(restored);})().catch(notify).finally(()=>setBooting(false));},[]);
   useEffect(()=>{
     requestGeneration.current++;catalogKey.current='';completed.current=null;positions.current={};galleryAnchor.current=undefined;
     setMedia([]);setDocuments([]);setTrash([]);setTransfers([]);setProfile(null);
@@ -93,29 +99,53 @@ function StorageApp(){
     return()=>{live=false;clearInterval(timer);listener.remove();};
   },[session,screen]);
   const load=async(more=false)=>{
-    if(!session||!['gallery','files','trash'].includes(screen))return;
+    if(!session||!(isGallery||screen==='files'||screen==='trash'))return;
+    if(more&&(!cursor||loading||(isGallery&&catalogKey.current!==requestedCatalog)))return;
+    if(!more)catalogKey.current=requestedCatalog;
     const id=++requestGeneration.current;setLoading(true);setError('');
     try {
-      const result=screen==='trash'?await storage.trashCatalog(more?cursor||'':''):await storage.catalog(collection,queries[collection],dates[collection],more?cursor||'':'');
+      const pageCursor=more?cursor||'':'';
+      const options=isGallery?{order:galleryOrder,kind:kind==='all'?undefined:kind}:undefined;
+      const result=screen==='trash'?await storage.trashCatalog(pageCursor):await storage.catalog(collection,queries[collection],dates[collection],pageCursor,options);
       if(id!==requestGeneration.current)return;
-      if(screen==='gallery')setMedia(old=>more?[...old,...result.items]:result.items);
+      if(isGallery)setMedia(old=>more?[...old,...result.items]:result.items);
       else if(screen==='files')setDocuments(old=>more?[...old,...result.items]:result.items);
       else setTrash(old=>more?[...old,...result.items]:result.items);
+      if(screen==='viewer'&&currentScreen.current==='viewer'&&result.items.length&&more){
+        setViewer(index=>index===viewer?index+1:index);
+      }
       setCursor(result.next_cursor);if(!more)setCatalogDirty(false);
     }catch(e){if(id===requestGeneration.current)setError(e instanceof Error?e.message:'Сервер недоступен');}finally{if(id===requestGeneration.current)setLoading(false);}
   };
   useEffect(()=>{
     if(!session||!['gallery','files','trash'].includes(screen))return;
-    const key=JSON.stringify([screen,queries[collection],dates[collection],revision]);
-    if(catalogKey.current===key)return;
-    catalogKey.current=key;const timer=setTimeout(()=>{load();},250);return()=>clearTimeout(timer);
-  },[session,screen,queries,dates,revision]);
+    if(catalogKey.current===requestedCatalog)return;
+    requestGeneration.current++;catalogKey.current='';setCursor(null);
+    const timer=setTimeout(()=>{if(catalogKey.current!==requestedCatalog)void load();},250);
+    return()=>clearTimeout(timer);
+  },[session,screen,requestedCatalog]);
   useEffect(()=>{storage.device.immersive(screen==='viewer');if(screen==='viewer'){setZoom(1);setPan({x:0,y:0});setViewerControls(true);}return()=>storage.device.immersive(false);},[screen]);
   useEffect(()=>{const event=BackHandler.addEventListener('hardwareBackPress',()=>{if(sheet){setSheet(null);return true;}if(screen==='gallery'&&serverSelecting){setServerSelected(new Map());setServerSelecting(false);return true;}if(screen==='viewer'){setScreen('gallery');return true;}if(screen==='settings'){setScreen(lastScreen.current);return true;}if(screen==='device'||screen==='picker'){setScreen(pickerOrigin.current);return true;}if(!['gallery','files','queue'].includes(screen)){setScreen('gallery');return true;}return false;});return()=>event.remove();},[screen,sheet,serverSelecting]);
 
   const chooseTheme=(value:Theme)=>{setTheme(value);storage.device.preference('theme',value);setSheet(null);};
   const changeColumns=(value:number)=>{const next=Math.max(2,Math.min(6,value));if(next===columns)return;setColumns(next);storage.device.preference('columns',String(next));};
   const chooseDate=()=>safe(async()=>{const result=await storage.dates(collection);setSheet({title:'По дате загрузки',items:[{label:'Все даты',action:()=>{setDates(old=>({...old,[collection]:''}));setSheet(null);}},...result.items.map(row=>({label:`${dateLabel(row.storage_date)} · ${row.file_count}`,action:()=>{setDates(old=>({...old,[collection]:row.storage_date}));setSheet(null);}}))]});});
+  const resetGalleryPage=()=>{
+    requestGeneration.current++;catalogKey.current='';galleryAnchor.current=undefined;
+    setCursor(null);setMedia([]);setLoading(true);setError('');
+  };
+  const changeGalleryKind=(value:GalleryKind)=>{
+    if(value===kind)return;
+    resetGalleryPage();setKind(value);
+  };
+  const changeGalleryOrder=(order:CatalogOrder)=>{
+    if(order===galleryOrder)return;
+    resetGalleryPage();
+    setGalleryOrder(order);storage.device.preference('galleryOrder',order);
+  };
+  const chooseGalleryOrder=()=>setSheet({title:'Порядок по дате загрузки',items:(['desc','asc'] as const).map(order=>({
+    label:galleryOrderLabels[order],action:()=>changeGalleryOrder(order),
+  }))});
   const acceptPicked=(chosen:DeviceFile[])=>{if(chosen.length){setPicked(chosen);setSelection(new Set(chosen.map(f=>f.uri)));setMode('copy');go('picker');}};
   const pick=()=>{pickerOrigin.current=screen==='files'?'files':'gallery';if(screen==='gallery'){go('device');return;}safe(async()=>acceptPicked(await storage.device.pickFiles()));};
   const ensureMedia=async()=>{
@@ -201,7 +231,11 @@ function StorageApp(){
   },[pendingShare,shareGroups,session,screen]);
   const trashFile=(file:StoredFile)=>Alert.alert('В корзину на 30 дней?',`${file.original_name}\nКопия на устройстве останется.`,[{text:'Отмена',style:'cancel'},{text:'В корзину',style:'destructive',onPress:()=>safe(async()=>{await storage.trash(file);setMedia(old=>old.filter(f=>f.id!==file.id));setDocuments(old=>old.filter(f=>f.id!==file.id));catalogKey.current='';go(file.media_kind==='photo'||file.media_kind==='video'?'gallery':'files');setRevision(v=>v+1);})}]);
   const showInfo=(file:StoredFile)=>setSheet({title:file.original_name,items:[{label:`${bytes(file.size_bytes)} · ${file.archive_path}`},{label:'Копировать на устройство',action:()=>download(file)},{label:'Вернуть на телефон',action:()=>confirmDownload([file],'move')},{label:'Поделиться файлом',action:()=>share([file])},{label:'Проверить серверную копию',action:()=>safe(async()=>{const result=await storage.verify(file);Alert.alert('Проверка',result);})},{label:'Переместить в корзину',action:()=>{setSheet(null);trashFile(file);}}]});
-  const next=(direction:number)=>{if(viewer+direction>=0&&viewer+direction<media.length){setViewer(viewer+direction);setZoom(1);setPan({x:0,y:0});}else if(direction>0&&cursor&&!loading){load(true);} };
+  const next=(direction:number)=>{
+    const index=viewer+direction;
+    if(index>=0&&index<media.length){setViewer(index);setZoom(1);setPan({x:0,y:0});}
+    else if(direction>0&&cursor&&!loading){setZoom(1);setPan({x:0,y:0});void load(true);}
+  };
   const gesture=useRef({x:0,y:0,zoom:1,pan:{x:0,y:0},distance:0,lastTap:0,pinched:false});
   const distance=(touches:readonly {pageX:number;pageY:number}[])=>{const [first,second]=touches;return first&&second?Math.hypot(first.pageX-second.pageX,first.pageY-second.pageY):0;};
   const viewerResponder=PanResponder.create({
@@ -227,12 +261,11 @@ function StorageApp(){
   const gridItems=useMemo(()=>{
     const items:MediaGridItem[]=[];let currentDate='';
     for(const file of media){
-      if(kind!=='all'&&file.media_kind!==kind)continue;
       if(file.storage_date!==currentDate){currentDate=file.storage_date;items.push({id:'date:'+currentDate,label:dateLabel(currentDate),heading:true});}
       items.push({id:file.id,label:file.original_name,uri:storage.api.mediaSource(file,true).uri,video:file.media_kind==='video'});
     }
     return items;
-  },[media,kind,session]);
+  },[media,session]);
   const rows=useMemo(()=>{
     const items:({type:'date';id:string;date:string}|{type:'file';id:string;file:StoredFile})[]=[];let date='';
     for(const file of documents){if(file.storage_date!==date){date=file.storage_date;items.push({type:'date',id:'date:'+date,date});}items.push({type:'file',id:file.id,file});}
@@ -269,10 +302,13 @@ function StorageApp(){
     body=<>{heading('Корзина',()=>go('settings'))}<FlatList data={trash} keyExtractor={item=>item.id} contentContainerStyle={styles.content} refreshing={loading} onRefresh={()=>load()} onEndReached={()=>{if(cursor&&!loading)load(true);}} ListHeaderComponent={<Text style={[styles.text,{color:color.muted,lineHeight:23,marginBottom:15}]}>Файлы удаляются окончательно через 30 дней. Восстановление вернёт файл в исходную дату.</Text>} renderItem={({item})=><View style={[styles.queueItem,{borderColor:color.line}]}><Text style={[styles.text,ink]}>{item.original_name}</Text><Text style={{color:color.muted,marginVertical:10}}>{bytes(item.size_bytes)}</Text>{button('Восстановить',()=>safe(async()=>{await storage.restore(item);setTrash(old=>old.filter(f=>f.id!==item.id));catalogKey.current='';}),true)}</View>}/></>;
   }else if(screen==='gallery'){
     body=<>{heading(serverSelecting?`Выбрано ${serverSelected.size}`:'Галерея',serverSelecting?clearServerSelection:undefined,serverSelecting?undefined:button('Выбрать',()=>setServerSelecting(true),true))}
-      <View style={[styles.filters,{borderColor:color.line}]}>{(['all','photo','video'] as const).map(value=><Pressable key={value} accessibilityRole="button" accessibilityState={{selected:kind===value}} onPress={()=>setKind(value)} style={({pressed})=>[styles.filter,{flex:1,borderColor:kind===value?color.accent:color.line,backgroundColor:color.surface,opacity:pressed?0.65:1}]}><Text numberOfLines={1} style={{color:kind===value?color.ink:color.muted,fontWeight:kind===value?'600':'400'}}>{{all:'Все',photo:'Фото',video:'Видео'}[value]}</Text></Pressable>)}</View>
-      <Pressable accessibilityRole="button" style={({pressed})=>[styles.dateButton,{borderColor:color.line,backgroundColor:color.surface,opacity:pressed?0.65:1}]} onPress={chooseDate}><Text numberOfLines={1} style={{color:color.ink,flex:1}}>{dates.media?dateLabel(dates.media):'Все даты'}</Text><Text style={{color:color.muted}}>⌄</Text></Pressable>
+      <View style={[styles.filters,{borderColor:color.line}]}>{(['all','photo','video'] as const).map(value=><Pressable key={value} accessibilityRole="button" accessibilityState={{selected:kind===value}} onPress={()=>changeGalleryKind(value)} style={({pressed})=>[styles.filter,{flex:1,borderColor:kind===value?color.accent:color.line,backgroundColor:color.surface,opacity:pressed?0.65:1}]}><Text numberOfLines={1} style={{color:kind===value?color.ink:color.muted,fontWeight:kind===value?'600':'400'}}>{{all:'Все',photo:'Фото',video:'Видео'}[value]}</Text></Pressable>)}</View>
+      <View style={styles.filters}>
+        <Pressable accessibilityRole="button" style={({pressed})=>[styles.dateButton,{flex:1,marginHorizontal:0,borderColor:color.line,backgroundColor:color.surface,opacity:pressed?0.65:1}]} onPress={chooseDate}><Text numberOfLines={1} style={{color:color.ink,flex:1}}>{dates.media?dateLabel(dates.media):'Все даты'}</Text><Text style={{color:color.muted}}>⌄</Text></Pressable>
+        <Pressable accessibilityRole="button" accessibilityLabel={`Порядок галереи. ${galleryOrderLabels[galleryOrder]}`} style={({pressed})=>[styles.dateButton,{marginHorizontal:0,borderColor:color.line,backgroundColor:color.surface,opacity:pressed?0.65:1}]} onPress={chooseGalleryOrder}><Text style={{color:color.ink}}>{galleryOrderLabels[galleryOrder]}</Text><Text style={{color:color.muted}}>⌄</Text></Pressable>
+      </View>
       <GridControls columns={columns} onChange={changeColumns} color={color}/>{catalogDirty?<Pressable accessibilityRole="button" onPress={()=>void load()} style={[styles.dateButton,{borderColor:color.accent,backgroundColor:color.surface}]}><Text style={{color:color.accent}}>Галерея изменилась · Обновить</Text></Pressable>:null}
-      <MediaGrid items={gridItems} columns={columns} color={color} selectedIds={serverSelectedIds} onSelectionChange={updateServerSelection} selectionMode={serverSelecting} selectionLocked={bulkBusy} anchor={galleryAnchor.current} onPositionChange={value=>{galleryAnchor.current=value;}} catalogKey={kind+dates.media} onColumnsChange={changeColumns} hasMore={!!cursor} loading={loading}
+      <MediaGrid items={gridItems} columns={columns} color={color} selectedIds={serverSelectedIds} onSelectionChange={updateServerSelection} selectionMode={serverSelecting} selectionLocked={bulkBusy} anchor={galleryAnchor.current} onPositionChange={value=>{galleryAnchor.current=value;}} catalogKey={kind+dates.media+galleryOrder} onColumnsChange={changeColumns} hasMore={!!cursor} loading={loading}
         onLoadMore={()=>{if(cursor&&!loading)void load(true);}} onRefresh={()=>void load()}
         onOpen={id=>{const index=media.findIndex(file=>file.id===id);if(index>=0){setViewer(index);go('viewer');}}}/>
       <View style={[styles.actions,{borderTopWidth:1,borderColor:color.line}]}>{serverSelecting?<View style={styles.selectionActions}>{button('Снять',clearServerSelection,true)}<View style={{flex:1}}>{serverSelected.size&&!bulkBusy?button('Действия · '+serverSelected.size,showSelectionActions):<View style={[styles.button,{backgroundColor:color.surface,borderWidth:1,borderColor:color.line}]}><Text style={{color:color.muted}}>{bulkBusy?'Обработка…':'Выберите файлы'}</Text></View>}</View></View>:button('＋  Загрузить с устройства',pick)}</View>

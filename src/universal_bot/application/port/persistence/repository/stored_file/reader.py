@@ -21,6 +21,7 @@ class IStoredFileReader(ABC):
         filters: FileFilterDTO,
         cursor: tuple[str, int, str] | None,
         limit: int,
+        ascending: bool = False,
     ) -> list[StoredFileQueryModel]: ...
 
     @abstractmethod

@@ -25,6 +25,6 @@ export interface DevicePort {
   canManageMedia(): Promise<boolean>;
   requestManageMedia(): Promise<void>;
   immersive(enabled: boolean): void;
-  preferences(): Promise<{theme: string; columns: number; baseUrl: string}>;
+  preferences(): Promise<{theme: string; columns: number; baseUrl: string; galleryOrder?: string}>;
   preference(key: string, value: string): void;
 }

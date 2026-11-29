@@ -1,3 +1,4 @@
+from typing import Literal
 from uuid import UUID
 
 from dishka.integrations.fastapi import FromDishka, inject
@@ -74,6 +75,7 @@ def create_file_router() -> APIRouter:
         date_to: str = "",
         cursor: str = "",
         limit: int = Query(default=50, ge=1, le=100),
+        order: Literal["asc", "desc"] = "desc",
         current: SessionQueryModel = Depends(session),
         *,
         get_file_catalog: FromDishka[GetFileCatalogInteractor],
@@ -88,6 +90,7 @@ def create_file_router() -> APIRouter:
             date_to=date_to,
             cursor=cursor,
             limit=limit,
+            ascending=order == "asc",
         )
         return PageResponse(
             items=[FileResponse.from_file(row) for row in page.items],

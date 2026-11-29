@@ -1,5 +1,6 @@
 export type Theme = 'system' | 'light' | 'dark';
 export type Collection = 'media' | 'files';
+export type CatalogOrder = 'asc' | 'desc';
 // The bearer token remains in native Android storage and never enters React state.
 export interface Session {baseUrl: string; userId: string; localId: string}
 export interface StoredFile {

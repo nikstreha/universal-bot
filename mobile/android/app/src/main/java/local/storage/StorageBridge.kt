@@ -117,8 +117,13 @@ class StorageBridge(private val context:ReactApplicationContext):ReactContextBas
         require(body==null || body.length<=64*1024)
         api().request(path,method,body?.let { JSONObject(it) },safeHeaders)
     }
-    @ReactMethod fun preferences(promise:Promise)=async(promise) { JSONObject().put("theme",preferences.getString("theme","system")).put("columns",preferences.getString("columns","3")!!.toInt()).put("baseUrl",preferences.getString("baseUrl",BuildConfig.SERVER_URL)) }
-    @ReactMethod fun preference(key:String,value:String) { if(key in setOf("theme","columns"))preferences.edit().putString(key,value).apply() }
+    @ReactMethod fun preferences(promise:Promise)=async(promise) {
+        JSONObject().put("theme",preferences.getString("theme","system"))
+            .put("columns",preferences.getString("columns","3")!!.toInt())
+            .put("baseUrl",preferences.getString("baseUrl",BuildConfig.SERVER_URL))
+            .put("galleryOrder",preferences.getString("galleryOrder","desc"))
+    }
+    @ReactMethod fun preference(key:String,value:String) { if(key in setOf("theme","columns","galleryOrder"))preferences.edit().putString(key,value).apply() }
     @ReactMethod fun beginLogin(baseUrl:String,promise:Promise)=async(promise) {
         require(secure.read("session")==null) { "Сначала выйдите из текущего аккаунта" }
         val server=ServerPolicy.base(baseUrl)

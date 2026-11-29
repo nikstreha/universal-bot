@@ -30,6 +30,7 @@ class GetFileCatalogInteractor:
         date_to: str = "",
         cursor: str = "",
         limit: int = 50,
+        ascending: bool = False,
     ) -> PaginatedResponse[StoredFileQueryModel]:
         await self._access_policy.require_access(user_id=user_id)
         ensure(1 <= limit <= 100, InvalidRequestError, "Неверный размер страницы")
@@ -48,6 +49,7 @@ class GetFileCatalogInteractor:
             filters=filters,
             cursor=anchor,
             limit=limit + 1,
+            ascending=ascending,
         )
         return PaginatedResponse(
             items=rows[:limit],

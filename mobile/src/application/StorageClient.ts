@@ -1,13 +1,15 @@
 import type {ApiPort, DevicePort} from './ports';
-import type {Collection, DateBucket, DeviceFile, Page, Profile, Session, StoredFile} from '../domain/models';
+import type {CatalogOrder, Collection, DateBucket, DeviceFile, Page, Profile, Session, StoredFile} from '../domain/models';
 
 export class StorageClient {
   constructor(readonly api: ApiPort, readonly device: DevicePort) {}
   async restoreSession() {const session = await this.device.getSession(); this.api.setSession(session); return session;}
   loginResult() {return this.device.pollLogin();}
   profile() {return this.api.request<Profile>('/me');}
-  catalog(collection: Collection, q='', date='', cursor='', trash=false) {
-    const params = new URLSearchParams({collection, state: trash?'trashed':'active', q, cursor, limit:'100'});
+  catalog(collection: Collection, q='', date='', cursor='', {order, kind}: {order?: CatalogOrder; kind?: StoredFile['media_kind']}={}) {
+    const params = new URLSearchParams({collection, state:'active', q, cursor, limit:'100'});
+    if(order) params.set('order',order);
+    if(kind) params.set('kind',kind);
     if(date) {params.set('date_from',date); params.set('date_to',date);}
     return this.api.request<Page<StoredFile>>('/files?'+params.toString());
   }

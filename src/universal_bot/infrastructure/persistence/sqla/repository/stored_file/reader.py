@@ -61,18 +61,20 @@ class SQLAStoredFileReader(IStoredFileReader):
         filters: FileFilterDTO,
         cursor: tuple[str, int, str] | None,
         limit: int,
+        ascending: bool = False,
     ) -> list[StoredFileQueryModel]:
         owner_id_raw = convert_to_primitive(owner_id)
         statement = select(table).where(
             *self._catalog_conditions(owner_id_raw, filters)
         )
+        columns = (table.c.storage_date, table.c.created_at, table.c.id)
         if cursor:
+            anchor = tuple_(*columns)
             statement = statement.where(
-                tuple_(table.c.storage_date, table.c.created_at, table.c.id) < cursor
+                anchor > cursor if ascending else anchor < cursor
             )
-        statement = statement.order_by(
-            table.c.storage_date.desc(), table.c.created_at.desc(), table.c.id.desc()
-        ).limit(limit)
+        ordering = columns if ascending else tuple(column.desc() for column in columns)
+        statement = statement.order_by(*ordering).limit(limit)
         return [
             StoredFileQueryModel(**row)
             for row in (await self._session.execute(statement)).mappings()
