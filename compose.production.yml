@@ -12,22 +12,19 @@ x-logging: &logging
     cache-max-file: '3'
 
 x-app: &app
-  image: ${STORAGE_IMAGE:-storage-app:local}
+  image: ${STORAGE_IMAGE:-storage-app:checkout}
   build:
     context: .
     target: app
   user: '10001:10001'
-  env_file: .env
-  environment:
-    STORAGE_ANDROID_KEYSTORE_PASSWORD: ''
   volumes:
     - type: bind
-      source: ${APP_DATA_DIR:?Set APP_DATA_DIR}
+      source: ${APP_DATA_DIR:-/srv/storage/app}
       target: /app/var
       bind:
         create_host_path: false
     - type: bind
-      source: ${GARAGE_SPACE_DIR:?Set GARAGE_SPACE_DIR}
+      source: ${GARAGE_SPACE_DIR:-/mnt/storage/.app-space-check}
       target: /storage-disk
       read_only: true
       bind:
@@ -56,13 +53,13 @@ services:
       GARAGE_CONFIG_FILE: /etc/garage.toml
     volumes:
       - type: bind
-        source: ${GARAGE_CONFIG_FILE:?Set GARAGE_CONFIG_FILE}
+        source: ${STORAGE_RUNTIME_DIR:-/etc/evtida-storage}/garage.toml
         target: /etc/garage.toml
         read_only: true
         bind:
           create_host_path: false
       - type: bind
-        source: ${GARAGE_DATA_DIR:?Set GARAGE_DATA_DIR}
+        source: ${GARAGE_DATA_DIR:-/mnt/storage/garage}
         target: /var/lib/garage
         bind:
           create_host_path: false
@@ -86,19 +83,25 @@ services:
 
   migrate:
     <<: *app
+    env_file:
+      - path: ${STORAGE_RUNTIME_DIR:-/etc/evtida-storage}/migrate.env
+        format: raw
     entrypoint: ['alembic']
     command: ['upgrade', 'head']
     restart: 'no'
     network_mode: none
     volumes:
       - type: bind
-        source: ${APP_DATA_DIR:?Set APP_DATA_DIR}
+        source: ${APP_DATA_DIR:-/srv/storage/app}
         target: /app/var
         bind:
           create_host_path: false
 
   api:
     <<: *app
+    env_file:
+      - path: ${STORAGE_RUNTIME_DIR:-/etc/evtida-storage}/api.env
+        format: raw
     networks:
       storage:
       ingress:
@@ -110,7 +113,7 @@ services:
       migrate:
         condition: service_completed_successfully
       garage:
-        condition: service_started
+        condition: service_healthy
     healthcheck:
       test: ['CMD', 'python', '-c', "import urllib.request; urllib.request.urlopen('http://api-ingress:7000/health/live', timeout=3).close()"]
       interval: 30s
@@ -120,6 +123,9 @@ services:
 
   bot:
     <<: *app
+    env_file:
+      - path: ${STORAGE_RUNTIME_DIR:-/etc/evtida-storage}/bot.env
+        format: raw
     command: ['bot']
     networks: [storage, outbound]
     depends_on:
@@ -130,7 +136,10 @@ services:
 
   worker:
     <<: *app
-    image: ${STORAGE_WORKER_IMAGE:-storage-worker:local}
+    image: ${STORAGE_WORKER_IMAGE:-storage-worker:checkout}
+    env_file:
+      - path: ${STORAGE_RUNTIME_DIR:-/etc/evtida-storage}/worker.env
+        format: raw
     build:
       context: .
       target: worker
@@ -141,18 +150,18 @@ services:
     memswap_limit: ${WORKER_MEMORY_LIMIT:-4g}
     volumes:
       - type: bind
-        source: ${APP_DATA_DIR:?Set APP_DATA_DIR}
+        source: ${APP_DATA_DIR:-/srv/storage/app}
         target: /app/var
         bind:
           create_host_path: false
       - type: bind
-        source: ${GARAGE_SPACE_DIR:?Set GARAGE_SPACE_DIR}
+        source: ${GARAGE_SPACE_DIR:-/mnt/storage/.app-space-check}
         target: /storage-disk
         read_only: true
         bind:
           create_host_path: false
       - type: bind
-        source: ${MODEL_CACHE_DIR:?Set MODEL_CACHE_DIR}
+        source: ${MODEL_CACHE_DIR:-/srv/storage/cache}
         target: /app/cache
         bind:
           create_host_path: false
@@ -167,7 +176,7 @@ services:
       migrate:
         condition: service_completed_successfully
       garage:
-        condition: service_started
+        condition: service_healthy
 
 networks:
   storage:

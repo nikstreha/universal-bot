@@ -1,40 +1,12 @@
-# Python-generated files
-__pycache__/
-*.py[oc]
-build/
-dist/
-wheels/
-*.egg-info
-.pytest_cache/
-.ruff_cache/
-var/
-mobile/
-docs/
-
-# Virtual environments
-.venv
-.venv-storage/
-
-# Enviroment variables
-.env.example
-.gitignore
-.git
-ruff.toml
-
-# Tests
-tests/
-# Never send credentials, backups or deployment data to the builder.
-.env
-.env.*
-*.sqlite3
-*.sqlite3-*
-*.db
-*.pem
-*.key
-*.sql
-*.tar
-*.tar.gz
-var-*/
-.manual/
-.server-setup/
-monitoring/
+**
+!Dockerfile
+!alembic.ini
+!README.md
+!pyproject.toml
+!uv.lock
+!src/
+!src/**
+**/__pycache__/
+**/*.py[oc]
+**/.env
+**/.env.*
