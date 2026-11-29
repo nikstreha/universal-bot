@@ -36,6 +36,8 @@ from universal_bot.domain.value_object.stored_file.id import StoredFileId
 from universal_bot.domain.value_object.time.timestamp import Timestamp
 from universal_bot.domain.value_object.upload.id import UploadId
 
+REPLACED_ORIGINAL_GRACE_SECONDS = 600
+
 
 class FinalizeUploadInteractor:
     def __init__(
@@ -110,9 +112,26 @@ class FinalizeUploadInteractor:
                 media_kind=MediaKind(kind),
                 at=Timestamp(self._clock.now()),
             )
-            await self._stored_file_writer.add(entity=file)
-            fresh.complete(file.id_)
-            if kind in ("photo", "video"):
+            # The write transaction serializes lookup and publication for uploads
+            # that finish concurrently, including uploads from different devices.
+            matching = (
+                await self._stored_file_writer.find_active_photo(
+                    owner_id=file.owner_id, sha256=file.sha256, size=file.size_bytes
+                )
+                if file.media_kind is MediaKind.PHOTO
+                else None
+            )
+            if matching is not None:
+                previous_key = matching.replace_matching_photo(file)
+                await self._stored_file_writer.retire_original(
+                    key=previous_key,
+                    delete_after=file.checked_at.after(REPLACED_ORIGINAL_GRACE_SECONDS),
+                )
+                fresh.complete(matching.id_)
+            else:
+                await self._stored_file_writer.add(entity=file)
+                fresh.complete(file.id_)
+            if matching is None and kind in ("photo", "video"):
                 task = Job.create(
                     id_=JobId(self._secrets.identity()),
                     kind=JobKind.THUMBNAIL,

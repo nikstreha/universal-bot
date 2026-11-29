@@ -43,3 +43,18 @@ Index(
     file_table.c.created_at,
     file_table.c.id,
 )
+Index(
+    "ix_file_photo_match",
+    file_table.c.owner_id,
+    file_table.c.state,
+    file_table.c.media_kind,
+    file_table.c.sha256,
+    file_table.c.size_bytes,
+)
+
+retired_photo_original_table = Table(
+    "retired_photo_original",
+    metadata,
+    Column("object_key", String, primary_key=True, nullable=False),
+    Column("delete_after", Integer, nullable=False, index=True),
+)

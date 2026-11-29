@@ -85,3 +85,11 @@ class MaintainStorageInteractor:
                     fresh = await self._upload_part_writer.find_by_id(key=part.id_)
                     if fresh:
                         await self._upload_part_writer.delete(entity=fresh)
+        async with self._uow:
+            retired_keys = await self._stored_file_writer.list_retired_originals(
+                at=Timestamp(self._clock.now()), limit=100
+            )
+        for key in retired_keys:
+            await self._storage.delete(key.value)
+            async with self._uow:
+                await self._stored_file_writer.forget_retired_original(key=key)

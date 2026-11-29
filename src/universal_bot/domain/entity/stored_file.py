@@ -182,6 +182,24 @@ class StoredFile(Entity[StoredFileId]):
         self.checked_at = at
         return self.integrity
 
+    def replace_matching_photo(self, replacement: StoredFile) -> ObjectKey:
+        self.require_active()
+        replacement.require_active()
+        if (
+            self.media_kind is not MediaKind.PHOTO
+            or replacement.media_kind is not MediaKind.PHOTO
+            or replacement.integrity is not FileIntegrity.VERIFIED
+            or (self.owner_id, self.sha256, self.size_bytes)
+            != (replacement.owner_id, replacement.sha256, replacement.size_bytes)
+        ):
+            raise StoredFileInvalidStateError()
+        previous_key = self.object_key
+        self.upload_id = replacement.upload_id
+        self.object_key = replacement.object_key
+        self.checked_at = replacement.checked_at
+        self.integrity = replacement.integrity
+        return previous_key
+
     def thumbnail_target(self, generation: int) -> ObjectKey:
         self.require_active()
         date = self.storage_date.value.strftime("%Y/%m/%d")

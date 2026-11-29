@@ -14,6 +14,7 @@ from universal_bot.application.service.access.access_policy import AccessPolicy
 from universal_bot.domain.common.guard import ensure
 from universal_bot.domain.entity.job import Job
 from universal_bot.domain.enum.file.state import FileState
+from universal_bot.domain.exception.common import InvalidStateError
 from universal_bot.domain.exception.job import LeaseLostError
 from universal_bot.domain.value_object.auth.failure_reason import FailureReason
 from universal_bot.domain.value_object.file.sha256 import SHA256Digest
@@ -83,6 +84,11 @@ class VerifyFileInteractor:
             ):
                 check.fail(FailureReason("FILE_UNAVAILABLE"), at)
                 return
+            ensure(
+                current.object_key == file.object_key,
+                InvalidStateError,
+                "Серверная копия обновилась во время проверки",
+            )
             observed_digest, observed_size = (SHA256Digest(digest), FileSize(size))
             integrity = current.record_integrity(observed_digest, observed_size, at)
             check.record_result(observed_digest, observed_size, integrity, at)
