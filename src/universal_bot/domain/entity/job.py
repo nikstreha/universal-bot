@@ -101,7 +101,12 @@ class Job(Entity[JobId]):
         if self.state is not JobState.RUNNING:
             raise JobInvalidStateError()
         self.error = reason
-        terminal = self.attempts >= 3 or reason.value == "CHECKSUM_MISMATCH"
+        terminal = (
+            self.attempts >= 3
+            or reason.value == "CHECKSUM_MISMATCH"
+            or self.kind is JobKind.THUMBNAIL
+            and reason.value in {"THUMBNAIL_TOO_LARGE", "UNSUPPORTED_PREVIEW"}
+        )
         self._state = JobState.FAILED if terminal else JobState.QUEUED
         self.next_attempt_at = at.after(min(300, 10 * 2**self.attempts))
         return terminal

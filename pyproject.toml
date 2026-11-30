@@ -20,6 +20,8 @@ dependencies = [
   "urllib3>=2.8.0",
   "typer>=0.29.1",
   "aioboto3>=15.5.0",
+  "pillow-heif>=1.9.0",
+  "anyio>=4.16.0",
 ]
 
 [project.optional-dependencies]

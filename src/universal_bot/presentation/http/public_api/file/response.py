@@ -1,6 +1,7 @@
 import re
 from urllib.parse import quote
 
+from anyio import CancelScope
 from starlette.responses import StreamingResponse
 
 from universal_bot.application.command.auth.authenticate_session import (
@@ -45,6 +46,7 @@ class FileResponseFactory:
         ensure(row.state == "active", FileTrashedError, "Сначала восстановите файл")
         key = row.thumbnail_key if thumbnail else row.object_key
         ensure(key, ThumbnailNotReadyError, "Миниатюра пока недоступна")
+        authorized_at = self._clock.now()
         size = await self._storage.size(key)
         start = 0
         end = size - 1
@@ -69,25 +71,27 @@ class FileResponseFactory:
             if not length:
                 return
             source = await self._storage.read(key, start, length)
-            checked = 0
+            checked = authorized_at
             try:
                 while chunk := (await source.read(256 * 1024)):
                     if self._clock.now() - checked >= 2:
-                        current = await self._authenticate(secret=authorization[7:])
-                        ensure(
-                            (
-                                await self._get_file(
-                                    user_id=current.user_id, file_id=row.id
-                                )
-                            ).state
-                            == "active",
-                            FileTrashedError,
-                            "Передача остановлена",
-                        )
+                        with CancelScope(shield=True):
+                            current = await self._authenticate(secret=authorization[7:])
+                            ensure(
+                                (
+                                    await self._get_file(
+                                        user_id=current.user_id, file_id=row.id
+                                    )
+                                ).state
+                                == "active",
+                                FileTrashedError,
+                                "Передача остановлена",
+                            )
                         checked = self._clock.now()
                     yield chunk
             finally:
-                await self._storage.close(source)
+                with CancelScope(shield=True):
+                    await self._storage.close(source)
 
         mime = "image/jpeg" if thumbnail else row.mime_type
         safe_inline = inline and (

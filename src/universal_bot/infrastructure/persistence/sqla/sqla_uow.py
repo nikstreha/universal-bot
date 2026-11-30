@@ -1,5 +1,6 @@
 from types import TracebackType
 
+from anyio import CancelScope
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -24,8 +25,11 @@ class SQLAUnitOfWork(IUnitOfWork):
         try:
             await self._session.execute(text("BEGIN IMMEDIATE"))
         except BaseException:
-            await self._session.close()
-            self._session = None
+            with CancelScope(shield=True):
+                try:
+                    await self._session.close()
+                finally:
+                    self._session = None
             raise
         return self
 
@@ -36,17 +40,20 @@ class SQLAUnitOfWork(IUnitOfWork):
         traceback: TracebackType | None,
     ) -> None:
         session = self.session
-        try:
-            if exc_type is None:
-                await session.commit()
-            else:
+        with CancelScope(shield=True):
+            try:
+                if exc_type is None:
+                    await session.commit()
+                else:
+                    await session.rollback()
+            except BaseException:
                 await session.rollback()
-        except BaseException:
-            await session.rollback()
-            raise
-        finally:
-            await session.close()
-            self._session = None
+                raise
+            finally:
+                try:
+                    await session.close()
+                finally:
+                    self._session = None
 
     async def flush(self) -> None:
         await self.session.flush()

@@ -1,6 +1,7 @@
 from collections.abc import AsyncIterator
 from typing import cast
 
+from anyio import CancelScope
 from dishka import Provider, Scope, alias, provide
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -232,8 +233,12 @@ class PersistenceProvider(Provider):
     async def reader_session(
         self, factory: async_sessionmaker[AsyncSession]
     ) -> AsyncIterator[ReaderSession]:
-        async with factory() as session:
+        session = factory()
+        try:
             yield ReaderSession(session)
+        finally:
+            with CancelScope(shield=True):
+                await session.close()
 
     @provide(scope=Scope.REQUEST)
     def writer_session(self, uow: SQLAUnitOfWork) -> WriterSession:

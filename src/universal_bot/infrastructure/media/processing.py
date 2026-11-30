@@ -6,7 +6,8 @@ import warnings
 from pathlib import Path
 
 import filetype
-from PIL import Image, ImageOps
+from PIL import Image, ImageOps, UnidentifiedImageError
+from pillow_heif import register_heif_opener
 
 from universal_bot.application.exception.common import (
     ThumbnailTooLargeError,
@@ -18,6 +19,8 @@ from universal_bot.application.port.persistence.file_storage.object_storage impo
     IObjectStorage,
 )
 from universal_bot.domain.common.guard import ensure
+
+register_heif_opener(thumbnails=False, depth_images=False, aux_images=False)
 
 
 class FiletypeInspector(IMediaInspector):
@@ -101,16 +104,21 @@ class LocalThumbnailer(IThumbnailer):
                 capture_output=True,
             )
             path = output
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", Image.DecompressionBombWarning)
-            with Image.open(path) as dimensions:
-                ensure(
-                    dimensions.width * dimensions.height <= 40000000,
-                    ThumbnailTooLargeError,
-                    "Слишком большое разрешение изображения",
-                )
-        with Image.open(path) as source:
-            image = ImageOps.exif_transpose(source).convert("RGB")
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", Image.DecompressionBombWarning)
+                with Image.open(path) as source:
+                    ensure(
+                        source.width * source.height <= 40_000_000,
+                        ThumbnailTooLargeError,
+                        "Слишком большое разрешение изображения",
+                    )
+                    image = ImageOps.exif_transpose(source).convert("RGB")
+        except UnidentifiedImageError as exc:
+            raise UnsupportedPreviewError() from exc
+        except (Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
+            raise ThumbnailTooLargeError() from exc
+        with image:
             image.thumbnail((640, 640))
             data = io.BytesIO()
             image.save(data, "JPEG", quality=82)
