@@ -6,14 +6,23 @@ export class StorageClient {
   async restoreSession() {const session = await this.device.getSession(); this.api.setSession(session); return session;}
   loginResult() {return this.device.pollLogin();}
   profile() {return this.api.request<Profile>('/me');}
-  catalog(collection: Collection, q='', date='', cursor='', {order, kind}: {order?: CatalogOrder; kind?: StoredFile['media_kind']}={}) {
+  catalog(collection: Collection, q='', date='', cursor='', {order, kind, from, to}: {
+    order?: CatalogOrder; kind?: StoredFile['media_kind']; from?: string; to?: string;
+  }={}) {
     const params = new URLSearchParams({collection, state:'active', q, cursor, limit:'100'});
     if(order) params.set('order',order);
     if(kind) params.set('kind',kind);
-    if(date) {params.set('date_from',date); params.set('date_to',date);}
+    const dateFrom=date || from;
+    const dateTo=date || to;
+    if(dateFrom) params.set('date_from',dateFrom);
+    if(dateTo) params.set('date_to',dateTo);
     return this.api.request<Page<StoredFile>>('/files?'+params.toString());
   }
-  dates(collection: Collection) {return this.api.request<Page<DateBucket>>('/files/dates?collection='+collection);}
+  dates(collection: Collection, cursor='', q='', kind?: StoredFile['media_kind']) {
+    const params = new URLSearchParams({collection, cursor, q, limit:'100'});
+    if(kind) params.set('kind',kind);
+    return this.api.request<Page<DateBucket>>('/files/dates?'+params.toString());
+  }
   trashCatalog(cursor='') {return this.api.request<Page<StoredFile>>('/files?state=trashed&limit=100&cursor='+encodeURIComponent(cursor));}
   async verify(file: StoredFile) {
     const key=String(Date.now())+'-'+Math.random().toString(36).slice(2);

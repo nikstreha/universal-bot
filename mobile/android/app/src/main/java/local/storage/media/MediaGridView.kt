@@ -67,7 +67,10 @@ class MediaGridView(private val react:ThemedReactContext):FrameLayout(react) {
     private var selectionAvailable=false
     private var selectionLocked=false
     private var hasMore=false
+    private var hasPrevious=false
+    private var loading=false
     private var requestedCount=-1
+    private var requestedPreviousCount=-1
     private var pendingAnchor:Pair<String,Int>?=null
     private var anchorApplied=false
     private var catalogKey:String?=null
@@ -124,17 +127,28 @@ class MediaGridView(private val react:ThemedReactContext):FrameLayout(react) {
         })
     }
     private fun childPosition(x:Float,y:Float):Int = recycler.findChildViewUnder(x,y)?.let { recycler.getChildAdapterPosition(it) } ?: RecyclerView.NO_POSITION
-    private fun savePosition() {
+    private fun visibleAnchor():Pair<String,Int>? {
         val position=layout.findFirstVisibleItemPosition()
-        val item=items.getOrNull(position)?:return
+        val item=items.getOrNull(position)?:return null
         val top=layout.findViewByPosition(position)?.top?:0
-        emit("topPositionChange",Arguments.createMap().apply { putString("id",item.id);putDouble("offset",top/resources.displayMetrics.density.toDouble()) })
+        return item.id to top
+    }
+    private fun savePosition() {
+        val (id,top)=visibleAnchor()?:return
+        emit("topPositionChange",Arguments.createMap().apply { putString("id",id);putDouble("offset",top/resources.displayMetrics.density.toDouble()) })
     }
     private fun restorePosition() {
         if(anchorApplied)return
         val anchor=pendingAnchor?:return
         val position=items.indexOfFirst { it.id==anchor.first }
         if(position>=0){layout.scrollToPositionWithOffset(position,anchor.second);anchorApplied=true}
+    }
+    private fun requestPrevious() {
+        if(!hasPrevious || loading || requestedPreviousCount==items.size)return
+        if(layout.findFirstVisibleItemPosition() in 0..24) {
+            requestedPreviousCount=items.size
+            emit("topLoadPrevious")
+        }
     }
     private fun claim(event:MotionEvent) {
         if(intercepting)return
@@ -211,6 +225,7 @@ class MediaGridView(private val react:ThemedReactContext):FrameLayout(react) {
         }
         recycler.addOnScrollListener(object:RecyclerView.OnScrollListener() {
             override fun onScrollStateChanged(view:RecyclerView,state:Int) {
+                if(state==RecyclerView.SCROLL_STATE_DRAGGING && !recycler.canScrollVertically(-1))requestPrevious()
                 if(state==RecyclerView.SCROLL_STATE_IDLE) {
                     savePosition()
                     for(i in 0 until recycler.childCount) {
@@ -220,13 +235,18 @@ class MediaGridView(private val react:ThemedReactContext):FrameLayout(react) {
                 }
             }
             override fun onScrolled(view:RecyclerView,dx:Int,dy:Int) {
-                if(hasMore && layout.findLastVisibleItemPosition()>=items.size-24 && requestedCount!=items.size) {
+                if(dy<0)requestPrevious()
+                if(!loading && hasMore && layout.findLastVisibleItemPosition()>=items.size-24 && requestedCount!=items.size) {
                     requestedCount=items.size;emit("topLoadMore")
                 }
             }
         })
         swipe.addView(recycler,ViewGroup.LayoutParams(-1,-1))
-        swipe.setOnRefreshListener { emit("topRefresh") }
+        swipe.setOnRefreshListener {
+            // Pull sets a native spinner even when JS ignores a repeat request.
+            swipe.isRefreshing=false
+            emit("topRefresh")
+        }
         addView(swipe,LayoutParams(-1,-1))
     }
     override fun dispatchTouchEvent(event:MotionEvent):Boolean {
@@ -325,7 +345,15 @@ class MediaGridView(private val react:ThemedReactContext):FrameLayout(react) {
         })
         main.post {
             if(disposed || generation!=dataGeneration)return@post
-            items=next;result.dispatchUpdatesTo(adapter);restorePosition();scheduleNativeLayout()
+            val first=before.firstOrNull { !it.heading }?.id
+            val prepended=first!=null && next.any { it.id==first } && next.firstOrNull { !it.heading }?.id!=first
+            val visible=if(prepended && anchorApplied)visibleAnchor() else null
+            items=next;result.dispatchUpdatesTo(adapter)
+            if(visible!=null) {
+                val position=next.indexOfFirst { it.id==visible.first }
+                if(position>=0)layout.scrollToPositionWithOffset(position,visible.second)
+            }
+            restorePosition();scheduleNativeLayout()
         }
         }
     }
@@ -340,6 +368,11 @@ class MediaGridView(private val react:ThemedReactContext):FrameLayout(react) {
     fun setSelectionAvailable(value:Boolean) { selectionAvailable=value }
     fun setSelectionLocked(value:Boolean) { selectionLocked=value }
     fun setMore(value:Boolean) { hasMore=value }
+    fun setHasPrevious(value:Boolean) { hasPrevious=value }
+    fun setLoading(value:Boolean) {
+        loading=value
+        if(!value) { requestedCount=-1;requestedPreviousCount=-1 }
+    }
     fun setAnchor(value:ReadableMap?) {
         if(value==null)return
         pendingAnchor=value.getString("id")?.let { it to (value.getDouble("offset")*resources.displayMetrics.density).roundToInt() }
@@ -348,9 +381,9 @@ class MediaGridView(private val react:ThemedReactContext):FrameLayout(react) {
     fun setCatalog(value:String?) {
         if(catalogKey==value)return
         val previous=catalogKey;catalogKey=value
-        if(previous!=null){anchorApplied=true;pendingAnchor=null;layout.scrollToPositionWithOffset(0,0);requestedCount=-1}
+        if(previous!=null){anchorApplied=true;pendingAnchor=null;layout.scrollToPositionWithOffset(0,0);requestedCount=-1;requestedPreviousCount=-1}
     }
-    fun setRefreshing(value:Boolean) { swipe.isRefreshing=value;if(!value)requestedCount=-1 }
+    fun setRefreshing(value:Boolean) { swipe.isRefreshing=value }
     fun setPalette(value:ReadableMap?) {
         if(value==null)return
         ink=Color.parseColor(value.getString("ink"));surface=Color.parseColor(value.getString("surface"))
@@ -469,9 +502,11 @@ class MediaGridManager:SimpleViewManager<MediaGridView>() {
     @ReactProp(name="selectionLocked") fun selectionLocked(view:MediaGridView,value:Boolean)=view.setSelectionLocked(value)
     @ReactProp(name="selectable") fun selectable(view:MediaGridView,value:Boolean)=view.setSelectable(value)
     @ReactProp(name="hasMore") fun more(view:MediaGridView,value:Boolean)=view.setMore(value)
+    @ReactProp(name="hasPrevious") fun previous(view:MediaGridView,value:Boolean)=view.setHasPrevious(value)
+    @ReactProp(name="loading") fun loading(view:MediaGridView,value:Boolean)=view.setLoading(value)
     @ReactProp(name="refreshing") fun refreshing(view:MediaGridView,value:Boolean)=view.setRefreshing(value)
     @ReactProp(name="palette") fun palette(view:MediaGridView,value:ReadableMap?)=view.setPalette(value)
     @ReactProp(name="anchor") fun anchor(view:MediaGridView,value:ReadableMap?)=view.setAnchor(value)
     @ReactProp(name="catalogKey") fun catalog(view:MediaGridView,value:String?)=view.setCatalog(value)
-    override fun getExportedCustomDirectEventTypeConstants():Map<String,Any> = listOf("Open","SelectionChange","ColumnsChange","LoadMore","Refresh","PositionChange").associate { "top$it" to mapOf("registrationName" to "on$it") }
+    override fun getExportedCustomDirectEventTypeConstants():Map<String,Any> = listOf("Open","SelectionChange","ColumnsChange","LoadMore","LoadPrevious","Refresh","PositionChange").associate { "top$it" to mapOf("registrationName" to "on$it") }
 }
