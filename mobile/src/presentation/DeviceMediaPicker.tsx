@@ -3,23 +3,28 @@ import {ActivityIndicator, AppState, FlatList, Linking, PermissionsAndroid, Plat
 import {storage} from '../composition';
 import {GridControls, MediaGrid, type GridPalette} from './MediaGrid';
 import {OrderDropdown} from './OrderDropdown';
-import type {CatalogOrder, DeviceAlbum, DeviceFile, DeviceMedia} from '../domain/models';
+import {MediaKindTabs} from './MediaKindTabs';
+import type {CatalogOrder, DeviceAlbum, DeviceFile, DeviceMedia, MediaKindFilter} from '../domain/models';
 
 
 type Access='checking'|'full'|'partial'|'denied';
+const allAlbumsLabels: Record<MediaKindFilter,string>={all:'Все фото и видео',photo:'Все фото',video:'Все видео'};
+const emptyLabels: Record<MediaKindFilter,string>={all:'Нет доступных фото и видео.',photo:'Нет доступных фото.',video:'Нет доступных видео.'};
 
 export function DeviceMediaPicker({sessionId,color,columns,onColumnsChange,order,onOrderChange,onBack,onSelected}: {
   sessionId:string;color:GridPalette;columns:number;onColumnsChange:(value:number)=>void;onBack:()=>void;onSelected:(files:DeviceFile[])=>void;
   order:CatalogOrder;onOrderChange:(order:CatalogOrder)=>void;
 }) {
   const [access,setAccess]=useState<Access>('checking');
-  const [albums,setAlbums]=useState<DeviceAlbum[]>([]),[album,setAlbum]=useState(''),[showAlbums,setShowAlbums]=useState(false);
+  const [albums,setAlbums]=useState<DeviceAlbum[]>([]),[album,setAlbum]=useState<DeviceAlbum|null>(null),[showAlbums,setShowAlbums]=useState(false);
+  const [kind,setKind]=useState<MediaKindFilter>('all');
   const [items,setItems]=useState<DeviceMedia[]>([]),[cursor,setCursor]=useState<string|null>(null);
   const [selected,setSelected]=useState<Map<string,DeviceMedia>>(new Map());
   const [loading,setLoading]=useState(false),[submitting,setSubmitting]=useState(false),[error,setError]=useState('');
   const [refreshing,setRefreshing]=useState(false);
   const [revision,setRevision]=useState(0);
   const generation=useRef(0),busy=useRef(false),live=useRef(true);
+  const albumId=album?.id||'';
   const version=Number(Platform.Version),permission=PermissionsAndroid.PERMISSIONS;
   const required=version>=34?[permission.READ_MEDIA_IMAGES,permission.READ_MEDIA_VIDEO,permission.READ_MEDIA_VISUAL_USER_SELECTED]:version>=33?[permission.READ_MEDIA_IMAGES,permission.READ_MEDIA_VIDEO]:[permission.READ_EXTERNAL_STORAGE];
   const checkAccess=async():Promise<Access>=>{
@@ -50,7 +55,7 @@ export function DeviceMediaPicker({sessionId,color,columns,onColumnsChange,order
     if(busy.current||access==='checking'||access==='denied'||more&&!cursor)return;
     const id=generation.current;busy.current=true;setLoading(true);setRefreshing(refresh);setError('');
     try{
-      const page=await storage.device.deviceMedia(album,more?cursor||'':'',sessionId,order);
+      const page=await storage.device.deviceMedia(albumId,more?cursor||'':'',sessionId,order,kind);
       if(!live.current||generation.current!==id)return;
       setItems(old=>more?[...old,...page.items.filter(file=>!old.some(item=>item.uri===file.uri))]:page.items);
       setCursor(page.next_cursor);
@@ -60,13 +65,14 @@ export function DeviceMediaPicker({sessionId,color,columns,onColumnsChange,order
   useLayoutEffect(()=>{
     generation.current++;busy.current=false;setItems([]);setCursor(null);setLoading(false);setRefreshing(false);
     void load();
-  },[album,access,revision,sessionId,order]);
+  },[albumId,access,revision,sessionId,order,kind]);
   useEffect(()=>{
-    if(access==='checking'||access==='denied'){setAlbums([]);return;}
+    setAlbums([]);
+    if(access==='checking'||access==='denied')return;
     let current=true;
-    storage.device.deviceAlbums(sessionId).then(rows=>{if(current)setAlbums(rows);}).catch(()=>{if(current)setAlbums([]);});
+    storage.device.deviceAlbums(sessionId,kind).then(rows=>{if(current)setAlbums(rows);}).catch(()=>{if(current)setAlbums([]);});
     return()=>{current=false;};
-  },[access,revision,sessionId]);
+  },[access,revision,sessionId,kind]);
   const submit=async()=>{
     if(submitting||!selected.size)return;
     setSubmitting(true);setError('');
@@ -89,9 +95,10 @@ export function DeviceMediaPicker({sessionId,color,columns,onColumnsChange,order
       <Text numberOfLines={1} style={[text,styles.title]}>С устройства</Text>
       <Text style={{color:color.muted}}>{selected.size} / 1000</Text>
     </View>
+    {(access==='full'||access==='partial')&&<MediaKindTabs kind={kind} onChange={setKind} color={color}/>}
     <View style={styles.toolbar}>
       <Pressable accessibilityRole="button" onPress={()=>setShowAlbums(v=>!v)} style={({pressed})=>[styles.album,styles.toolbarAlbum,{borderColor:color.line,backgroundColor:color.surface,opacity:pressed?0.65:1}]}>
-        <Text numberOfLines={1} style={[text,styles.albumLabel]}>{showAlbums?'Альбомы':albums.find(a=>a.id===album)?.name||'Все фото и видео'}</Text>
+        <Text numberOfLines={1} style={[text,styles.albumLabel]}>{showAlbums?'Альбомы':album?.name||allAlbumsLabels[kind]}</Text>
         <Text style={{color:color.muted}}>{showAlbums?'⌃':'⌄'}</Text>
       </Pressable>
       {!showAlbums&&(access==='full'||access==='partial')?<OrderDropdown order={order} onChange={onOrderChange} color={color}/>:null}
@@ -101,10 +108,10 @@ export function DeviceMediaPicker({sessionId,color,columns,onColumnsChange,order
     {access==='partial'?<View style={styles.notice}><Text style={{color:color.muted}}>Показаны только разрешённые фото и видео.</Text><Pressable onPress={()=>void requestAccess()} accessibilityRole="button" style={({pressed})=>[styles.link,{borderWidth:1,borderRadius:5,borderColor:color.line,backgroundColor:color.surface,paddingHorizontal:12,marginTop:6,opacity:pressed?0.65:1}]}><Text style={{color:color.accent}}>Изменить доступ</Text></Pressable></View>:null}
     {access==='denied'?<View style={styles.notice}><Text style={text}>Разрешите доступ к фото и видео, чтобы выбрать файлы здесь.</Text><Pressable onPress={()=>void requestAccess()} accessibilityRole="button" style={({pressed})=>[styles.link,{borderWidth:1,borderRadius:5,borderColor:color.line,backgroundColor:color.surface,paddingHorizontal:12,marginTop:6,opacity:pressed?0.65:1}]}><Text style={{color:color.accent}}>Разрешить доступ</Text></Pressable><Pressable onPress={()=>void Linking.openSettings()} accessibilityRole="button" style={({pressed})=>[styles.link,{borderWidth:1,borderRadius:5,borderColor:color.line,backgroundColor:color.surface,paddingHorizontal:12,marginTop:6,opacity:pressed?0.65:1}]}><Text style={{color:color.accent}}>Настройки Android</Text></Pressable></View>:null}
     {error?<Pressable onPress={()=>{setSelected(new Map());setRevision(v=>v+1);}} style={styles.notice}><Text style={{color:color.accent}}>{error} Повторить</Text></Pressable>:null}
-    {showAlbums?<FlatList data={[{id:'',name:'Все фото и видео',count:albums.reduce((sum,a)=>sum+a.count,0)},...albums]} keyExtractor={item=>item.id} renderItem={({item})=><Pressable accessibilityRole="button" onPress={()=>{setAlbum(item.id);setShowAlbums(false);}} style={({pressed})=>[styles.album,{borderColor:color.line,backgroundColor:pressed?color.surface:color.bg}]}><Text style={{color:album===item.id?color.accent:color.ink}}>{item.name}</Text><Text style={{color:color.muted}}>{item.count} ›</Text></Pressable>}/>:<MediaGrid items={gridItems} catalogKey={album+access+revision+order} columns={columns} onColumnsChange={onColumnsChange} color={color}
-      selectedIds={selectedIds} onSelectionChange={updateSelection} hasMore={!!cursor} loading={loading||access==='checking'} refreshing={refreshing}
+    {showAlbums?<FlatList data={[{id:'',name:allAlbumsLabels[kind],count:albums.reduce((sum,a)=>sum+a.count,0)},...albums]} keyExtractor={item=>item.id} renderItem={({item})=><Pressable accessibilityRole="button" accessibilityState={{selected:albumId===item.id}} onPress={()=>{setAlbum(item.id?item:null);setShowAlbums(false);}} style={({pressed})=>[styles.album,{borderColor:color.line,backgroundColor:pressed?color.surface:color.bg}]}><Text style={{color:albumId===item.id?color.accent:color.ink}}>{item.name}</Text><Text style={{color:color.muted}}>{item.count} ›</Text></Pressable>}/>:<MediaGrid items={gridItems} catalogKey={JSON.stringify([albumId,kind,access,revision,order])} columns={columns} onColumnsChange={onColumnsChange} color={color}
+      selectedIds={selectedIds} onSelectionChange={updateSelection} selectionLocked={submitting||loading&&!items.length} hasMore={!!cursor} loading={loading||access==='checking'} refreshing={refreshing}
       onLoadMore={()=>void load(true)} onRefresh={()=>{setSelected(new Map());void load(false,true);}}
-      emptyText={access==='denied'?'Разрешите доступ к медиатеке.':'В этом альбоме нет доступных фото и видео.'}/>}
+      emptyText={access==='denied'?'Разрешите доступ к медиатеке.':emptyLabels[kind]}/>}
     <View style={[styles.footer,{borderColor:color.line,backgroundColor:color.bg}]}>
       <Pressable accessibilityRole="button" disabled={!selected.size||submitting} onPress={()=>setSelected(new Map())} style={({pressed})=>[styles.clear,{borderColor:color.line,backgroundColor:color.surface,opacity:!selected.size?0.4:pressed?0.65:1}]}><Text style={text}>Снять</Text></Pressable>
       <Pressable accessibilityRole="button" disabled={!selected.size||submitting} onPress={()=>void submit()} style={({pressed})=>[styles.button,{flex:1,borderWidth:1,borderColor:selected.size?color.accent:color.line,backgroundColor:selected.size?color.accent:color.surface,opacity:pressed?0.65:1}]}><Text style={{color:selected.size?color.buttonInk:color.muted,fontWeight:'600'}}>{submitting?'Подготовка…':`Продолжить · ${selected.size}`}</Text></Pressable>

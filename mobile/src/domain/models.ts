@@ -13,6 +13,7 @@ export interface Page<T> {items: T[]; next_cursor: string|null}
 export interface DateBucket {storage_date: string; file_count: number; size_bytes: number}
 export interface DeviceFile {uri: string; name: string; size: number; mime: string}
 export interface DeviceMedia extends DeviceFile {kind: 'photo'|'video'}
+export type MediaKindFilter = 'all' | DeviceMedia['kind'];
 export interface DeviceAlbum {id: string; name: string; count: number}
 export interface Transfer {
   id: string; name: string; state: string; mode: 'copy'|'move'; direction: 'upload'|'download';

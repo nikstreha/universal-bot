@@ -5,8 +5,8 @@ async function call(name: string, ...args: unknown[]) {return JSON.parse(await b
 export const device: DevicePort = {
   getSession:()=>call('getSession'), beginLogin:url=>call('beginLogin',url), pollLogin:()=>call('pollLogin'),
   requestAccess:()=>call('requestAccess'), logout:()=>call('logout'), pickFiles:()=>call('pickFiles'),
-  deviceAlbums:sessionId=>call('deviceAlbums',sessionId),
-  deviceMedia:(album,cursor,sessionId,order)=>call('deviceMedia',album,cursor,sessionId,order),
+  deviceAlbums:(sessionId,kind)=>call('deviceAlbums',sessionId,kind),
+  deviceMedia:(album,cursor,sessionId,order,kind)=>call('deviceMedia',album,cursor,sessionId,order,kind),
   selectDeviceMedia:(uris,sessionId)=>call('selectDeviceMedia',uris,sessionId),
   enqueue:(files,mode)=>call('enqueue',files,mode), download:file=>call('download',file),
   downloadFiles:(files,mode,sessionId)=>call('downloadFiles',files,mode,sessionId),

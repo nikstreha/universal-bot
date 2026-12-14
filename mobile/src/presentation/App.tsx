@@ -12,11 +12,11 @@ import {GridControls, MediaGrid, type MediaGridItem, type GridAnchor} from './Me
 import {CatalogDatePicker, dateLabel, type DateAction} from './CatalogDatePicker';
 import {OrderDropdown} from './OrderDropdown';
 import {MediaViewer} from './MediaViewer';
+import {MediaKindTabs} from './MediaKindTabs';
 import {formatTransferEta,sampleTransferEta,type TransferSample} from './transferEta';
-import type {CatalogOrder, Collection, DeviceFile, Profile, Session, StoredFile, Theme, Transfer} from '../domain/models';
+import type {CatalogOrder, Collection, DeviceFile, MediaKindFilter, Profile, Session, StoredFile, Theme, Transfer} from '../domain/models';
 
 type Screen='gallery'|'files'|'queue'|'settings'|'trash'|'picker'|'device';
-type GalleryKind='all'|'photo'|'video';
 type TransferFilter='all'|'actionable'|'finished';
 type CatalogLoad='initial'|'refresh'|'previous'|'next';
 type CatalogJump={date:string;sequence:number};
@@ -46,7 +46,7 @@ function StorageApp(){
   const [baseUrl,setBaseUrl]=useState(''),[loginCode,setLoginCode]=useState(''),[attempt,setAttempt]=useState(false),[denied,setDenied]=useState(false),[requestStatus,setRequestStatus]=useState('not_requested');
   const [profile,setProfile]=useState<Profile|null>(null),[error,setError]=useState(''),[loading,setLoading]=useState(false),[catalogDirty,setCatalogDirty]=useState(false);
   const [media,setMedia]=useState<StoredFile[]>([]),[documents,setDocuments]=useState<StoredFile[]>([]),[trash,setTrash]=useState<StoredFile[]>([]);
-  const [queries,setQueries]=useState({media:'',files:''}),[dates,setDates]=useState({media:'',files:''}),[kind,setKind]=useState<GalleryKind>('all');
+  const [queries,setQueries]=useState({media:'',files:''}),[dates,setDates]=useState({media:'',files:''}),[kind,setKind]=useState<MediaKindFilter>('all');
   const [jumps,setJumps]=useState<Partial<Record<Collection,CatalogJump>>>({});
   const [datePicker,setDatePicker]=useState<DateAction|null>(null);
   const [cursor,setCursor]=useState<string|null>(null),[revision,setRevision]=useState(0),[transfers,setTransfers]=useState<Transfer[]>([]);
@@ -215,7 +215,7 @@ function StorageApp(){
     setJumps(old=>({...old,[collection]:jump}));
     setDatePicker(null);
   };
-  const changeGalleryKind=(value:GalleryKind)=>{
+  const changeGalleryKind=(value:MediaKindFilter)=>{
     if(value===kind)return;
     setKind(value);
     setJumps(old=>({...old,media:undefined}));
@@ -441,7 +441,7 @@ function StorageApp(){
     body=<>{heading('Корзина',()=>go('settings'))}<FlatList data={trash} keyExtractor={item=>item.id} contentContainerStyle={styles.content} refreshing={refreshing} onRefresh={()=>void load()} onEndReached={()=>void load('next')} ListHeaderComponent={<Text style={[styles.text,{color:color.muted,lineHeight:23,marginBottom:15}]}>Файлы удаляются окончательно через 30 дней. Восстановление вернёт файл в исходную дату.</Text>} renderItem={({item})=><View style={[styles.queueItem,{borderColor:color.line}]}><Text style={[styles.text,ink]}>{item.original_name}</Text><Text style={{color:color.muted,marginVertical:10}}>{bytes(item.size_bytes)}</Text>{button('Восстановить',()=>safe(async()=>{await storage.restore(item);setTrash(old=>old.filter(f=>f.id!==item.id));catalogKey.current='';}),true)}</View>}/></>;
   }else if(screen==='gallery'){
     body=<>{heading(serverSelecting?`Выбрано ${serverSelected.size}`:'Галерея',serverSelecting?clearServerSelection:undefined,serverSelecting?undefined:button('Выбрать',()=>setServerSelecting(true),true))}
-      <View style={[styles.filters,{borderColor:color.line}]}>{(['all','photo','video'] as const).map(value=><Pressable key={value} accessibilityRole="button" accessibilityState={{selected:kind===value}} onPress={()=>changeGalleryKind(value)} style={({pressed})=>[styles.filter,{flex:1,borderColor:kind===value?color.accent:color.line,backgroundColor:color.surface,opacity:pressed?0.65:1}]}><Text numberOfLines={1} style={{color:kind===value?color.ink:color.muted,fontWeight:kind===value?'600':'400'}}>{{all:'Все',photo:'Фото',video:'Видео'}[value]}</Text></Pressable>)}</View>
+      <MediaKindTabs kind={kind} onChange={changeGalleryKind} color={color}/>
       {dateControls}
       <View style={styles.galleryControls}>
         <GridControls columns={columns} onChange={changeColumns} color={color} compact/>

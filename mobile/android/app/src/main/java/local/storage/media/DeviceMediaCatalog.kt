@@ -7,18 +7,29 @@ import android.net.Uri
 import android.os.Bundle
 import android.content.ContentResolver
 import android.provider.MediaStore
+import android.provider.MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE
+import android.provider.MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO
 import org.json.JSONArray
 import org.json.JSONObject
 
 /** Local indexed photos/videos only. Never accepts filesystem paths from JS. */
 class DeviceMediaCatalog(private val context: Context) {
     private val collection = MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL)
-    private val visible = "media_type IN (1,3) AND is_pending=0 AND is_trashed=0"
     private val projection = arrayOf("_id", "_display_name", "_size", "mime_type", "media_type", "volume_name", "date_added")
+
+    private fun visible(kind: String): String {
+        val filter = when (kind) {
+            "all" -> "media_type IN ($MEDIA_TYPE_IMAGE,$MEDIA_TYPE_VIDEO)"
+            "photo" -> "media_type=$MEDIA_TYPE_IMAGE"
+            "video" -> "media_type=$MEDIA_TYPE_VIDEO"
+            else -> throw IllegalArgumentException("Неизвестный тип медиа")
+        }
+        return "$filter AND is_pending=0 AND is_trashed=0"
+    }
 
     private fun file(cursor: Cursor): JSONObject {
         val volume = cursor.getString(5)
-        val video = cursor.getInt(4) == MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO
+        val video = cursor.getInt(4) == MEDIA_TYPE_VIDEO
         val base = if (video) MediaStore.Video.Media.getContentUri(volume) else MediaStore.Images.Media.getContentUri(volume)
         return JSONObject().put("uri", ContentUris.withAppendedId(base, cursor.getLong(0)).toString())
             .put("name", cursor.getString(1) ?: "file").put("size", cursor.getLong(2).coerceAtLeast(0))
@@ -26,9 +37,9 @@ class DeviceMediaCatalog(private val context: Context) {
             .put("kind", if (video) "video" else "photo")
     }
 
-    fun albums(): JSONArray {
+    fun albums(kind: String): JSONArray {
         val albums = linkedMapOf<String, JSONObject>()
-        context.contentResolver.query(collection, arrayOf("volume_name", "bucket_id", "bucket_display_name"), visible, null, null)?.use { cursor ->
+        context.contentResolver.query(collection, arrayOf("volume_name", "bucket_id", "bucket_display_name"), visible(kind), null, null)?.use { cursor ->
             while (cursor.moveToNext()) {
                 val id = cursor.getString(0) + ":" + cursor.getString(1)
                 val album = albums.getOrPut(id) {
@@ -40,12 +51,12 @@ class DeviceMediaCatalog(private val context: Context) {
         return JSONArray(albums.values.sortedBy { it.getString("name").lowercase() })
     }
 
-    fun page(album: String, pageCursor: String, order: String): JSONObject {
+    fun page(album: String, pageCursor: String, order: String, kind: String): JSONObject {
         require(order in setOf("asc", "desc"))
         val ascending = order == "asc"
         val direction = if (ascending) "ASC" else "DESC"
         val comparison = if (ascending) ">" else "<"
-        val clauses = mutableListOf(visible)
+        val clauses = mutableListOf(visible(kind))
         val arguments = mutableListOf<String>()
         if (album.isNotEmpty()) {
             val parts = album.split(':', limit = 2)
@@ -95,9 +106,9 @@ class DeviceMediaCatalog(private val context: Context) {
         require(uri.scheme == "content" && uri.authority == "media" && uri.query == null && uri.fragment == null)
         require(parts.size == 4 && parts[1] in setOf("images", "video") && parts[2] == "media")
         val id = parts[3].toLong(); require(id > 0)
-        val type = if (parts[1] == "images") "1" else "3"
-        return context.contentResolver.query(collection, projection, "$visible AND _id=? AND volume_name=? AND media_type=?",
-            arrayOf(id.toString(), parts[0], type), null)?.use { cursor ->
+        val kind = if (parts[1] == "images") "photo" else "video"
+        return context.contentResolver.query(collection, projection, "${visible(kind)} AND _id=? AND volume_name=?",
+            arrayOf(id.toString(), parts[0]), null)?.use { cursor ->
             require(cursor.moveToFirst()) { "Файл больше недоступен. Обновите выбор." }
             file(cursor).also { require(it.getString("uri") == raw) }
         } ?: throw IllegalArgumentException("Не удалось прочитать файл")

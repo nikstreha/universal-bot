@@ -205,13 +205,13 @@ class StorageBridge(private val context:ReactApplicationContext):ReactContextBas
             .putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
         activity.startActivityForResult(intent,6101)
     }
-    @ReactMethod fun deviceAlbums(sessionId:String,promise:Promise)=async(promise) {
+    @ReactMethod fun deviceAlbums(sessionId:String,kind:String,promise:Promise)=async(promise) {
         require(sameSession(sessionId)) { "Сессия изменилась" }
-        DeviceMediaCatalog(context).albums().also { require(sameSession(sessionId)) }
+        DeviceMediaCatalog(context).albums(kind).also { require(sameSession(sessionId)) }
     }
-    @ReactMethod fun deviceMedia(album:String,cursor:String,sessionId:String,order:String,promise:Promise)=async(promise) {
+    @ReactMethod fun deviceMedia(album:String,cursor:String,sessionId:String,order:String,kind:String,promise:Promise)=async(promise) {
         require(sameSession(sessionId)) { "Сессия изменилась" }
-        DeviceMediaCatalog(context).page(album,cursor,order).also { require(sameSession(sessionId)) }
+        DeviceMediaCatalog(context).page(album,cursor,order,kind).also { require(sameSession(sessionId)) }
     }
     @ReactMethod fun selectDeviceMedia(uris:ReadableArray,sessionId:String,promise:Promise)=async(promise) {
         require(sameSession(sessionId)) { "Сессия изменилась" }
