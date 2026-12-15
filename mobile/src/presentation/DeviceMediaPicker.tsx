@@ -97,7 +97,8 @@ export function DeviceMediaPicker({sessionId,color,columns,onColumnsChange,order
     </View>
     {(access==='full'||access==='partial')&&<MediaKindTabs kind={kind} onChange={setKind} color={color}/>}
     <View style={styles.toolbar}>
-      <Pressable accessibilityRole="button" onPress={()=>setShowAlbums(v=>!v)} style={({pressed})=>[styles.album,styles.toolbarAlbum,{borderColor:color.line,backgroundColor:color.surface,opacity:pressed?0.65:1}]}>
+      <Pressable accessibilityRole="button" accessibilityState={{expanded:showAlbums}} onPress={()=>setShowAlbums(v=>!v)}
+        style={({pressed})=>[styles.albumTrigger,{borderColor:color.line,backgroundColor:color.surface,opacity:pressed?0.65:1}]}>
         <Text numberOfLines={1} style={[text,styles.albumLabel]}>{showAlbums?'Альбомы':album?.name||allAlbumsLabels[kind]}</Text>
         <Text style={{color:color.muted}}>{showAlbums?'⌃':'⌄'}</Text>
       </Pressable>
@@ -123,7 +124,9 @@ const styles=StyleSheet.create({
   fill:{flex:1,minHeight:0},header:{flexDirection:'row',alignItems:'center',gap:8,paddingHorizontal:16,paddingVertical:12},
   icon:{minWidth:48,minHeight:48,borderWidth:1,borderRadius:5,alignItems:'center',justifyContent:'center'},title:{fontSize:24,fontWeight:'600',flex:1,minWidth:0},
   album:{paddingHorizontal:16,minHeight:54,flexDirection:'row',alignItems:'center',justifyContent:'space-between',borderBottomWidth:StyleSheet.hairlineWidth},
-  toolbar:{flexDirection:'row',alignItems:'center',gap:8,paddingHorizontal:16},toolbarAlbum:{flex:1,minWidth:0,gap:8},albumLabel:{flexShrink:1},
+  toolbar:{flexDirection:'row',alignItems:'center',gap:8,paddingHorizontal:16},
+  albumTrigger:{flex:1,minWidth:0,minHeight:44,flexDirection:'row',alignItems:'center',gap:8,paddingHorizontal:10,borderWidth:1,borderRadius:8},
+  albumLabel:{flex:1},
   notice:{paddingHorizontal:16,paddingVertical:12},link:{minHeight:44,justifyContent:'center'},
   footer:{flexDirection:'row',gap:8,padding:16,borderTopWidth:1},clear:{minWidth:80,minHeight:48,borderWidth:1,borderRadius:6,alignItems:'center',justifyContent:'center'},
   button:{minHeight:48,alignItems:'center',justifyContent:'center',borderRadius:5},
