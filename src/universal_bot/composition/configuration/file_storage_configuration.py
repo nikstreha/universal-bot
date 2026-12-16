@@ -14,6 +14,7 @@ class FileStorageConfiguration(BaseModel):
     region: str = "garage"
     secure: bool = False
     disk_path: Path | None = None
+    thumbnail_dir: Path | None = None
     require_mount: bool = False
     min_free_bytes: int = Field(default=1024**3, ge=0)
 
@@ -39,7 +40,7 @@ class FileStorageConfiguration(BaseModel):
         _ = parsed.port
         return value.rstrip("/")
 
-    @field_validator("disk_path", mode="before")
+    @field_validator("disk_path", "thumbnail_dir", mode="before")
     @classmethod
-    def blank_disk_path(cls, value):
+    def blank_optional_path(cls, value):
         return None if value == "" else value

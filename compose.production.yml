@@ -102,6 +102,26 @@ services:
     env_file:
       - path: ${STORAGE_RUNTIME_DIR:-/etc/evtida-storage}/api.env
         format: raw
+    environment:
+      APP__FILE_STORAGE__THUMBNAIL_DIR: /app/thumbnails
+    volumes:
+      - type: bind
+        source: ${APP_DATA_DIR:-/srv/storage/app}
+        target: /app/var
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${GARAGE_SPACE_DIR:-/mnt/storage/.app-space-check}
+        target: /storage-disk
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${THUMBNAIL_DIR:-/mnt/reserv/thumbnails}
+        target: /app/thumbnails
+        read_only: true
+        bind:
+          create_host_path: false
     networks:
       storage:
       ingress:
@@ -140,6 +160,8 @@ services:
     env_file:
       - path: ${STORAGE_RUNTIME_DIR:-/etc/evtida-storage}/worker.env
         format: raw
+    environment:
+      APP__FILE_STORAGE__THUMBNAIL_DIR: /app/thumbnails
     build:
       context: .
       target: worker
@@ -163,6 +185,11 @@ services:
       - type: bind
         source: ${MODEL_CACHE_DIR:-/srv/storage/cache}
         target: /app/cache
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${THUMBNAIL_DIR:-/mnt/reserv/thumbnails}
+        target: /app/thumbnails
         bind:
           create_host_path: false
     deploy:

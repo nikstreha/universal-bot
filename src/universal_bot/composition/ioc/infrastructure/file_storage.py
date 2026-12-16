@@ -11,6 +11,9 @@ from universal_bot.composition.configuration.file_storage_configuration import (
     FileStorageConfiguration,
 )
 from universal_bot.infrastructure.persistence.file_storage.s3 import S3Storage
+from universal_bot.infrastructure.persistence.file_storage.thumbnail_storage import (
+    ThumbnailLocalStorage,
+)
 
 
 class FileStorageProvider(Provider):
@@ -37,7 +40,7 @@ class FileStorageProvider(Provider):
                 response_checksum_validation="when_required",
             ),
         ) as client:
-            yield S3Storage(
+            storage: IObjectStorage = S3Storage(
                 client,
                 config.bucket,
                 config.staging_bucket,
@@ -45,3 +48,10 @@ class FileStorageProvider(Provider):
                 config.require_mount,
                 config.min_free_bytes,
             )
+            if config.thumbnail_dir is not None:
+                storage = ThumbnailLocalStorage(
+                    storage,
+                    config.thumbnail_dir,
+                    config.min_free_bytes,
+                )
+            yield storage
